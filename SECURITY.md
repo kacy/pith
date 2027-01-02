@@ -275,6 +275,36 @@ from dependencies:
   build scripts. Covered offline by `tooling/test_packages.sh` (part of
   `make cli-regressions-only`). See [docs/packages.md](docs/packages.md).
 
+## Release artifacts and provenance
+
+Each GitHub Release ships platform tarballs (`pith-<os>-<arch>.tar.gz`),
+`install.sh`, per-file SHA-256 digests (`pith-<os>-<arch>.tar.gz.sha256` and
+`install.sh.sha256`), and a combined `SHA256SUMS` file listing all tarballs and
+`install.sh` by filename.
+
+The `publish` job in `.github/workflows/release.yml` signs GitHub Artifact
+Attestations for every tarball, `SHA256SUMS`, and `install.sh`. The `build` and
+`smoke-llvm` jobs hold `contents: read` only; `contents: write`, `id-token:
+write`, and `attestations: write` are scoped to `publish`.
+
+To verify a downloaded release tarball manually:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify pith-<os>-<arch>.tar.gz -R kacy/pith
+```
+
+`install.sh` verifies the tarball's `.sha256` digest by default. Set
+`PITH_VERIFY_ATTESTATION=1` to also run `gh attestation verify` before
+unpacking:
+
+```sh
+curl -fsSL https://pithlang.org/install.sh | PITH_VERIFY_ATTESTATION=1 sh
+```
+
+Attestation verification requires `gh` on `PATH` and stops the install if `gh`
+is missing or if verification fails.
+
 ## Container
 
 The final stage of the `Dockerfile` runs as the non-root user `pith`

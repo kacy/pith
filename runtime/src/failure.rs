@@ -28,10 +28,61 @@ use crate::concurrency::sync_handle::{BlockCount, SyncHeader};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Number of simultaneously held mutexes stored inline inside a catch `Frame`
 /// without heap allocation.
 const INLINE_LOCKS: usize = 4;
+
+/// Number of registered cleanup hooks stored inline inside a catch `Frame`
+/// without heap allocation (covers typical request handlers holding 1-2 DB pins).
+const INLINE_CLEANUPS: usize = 2;
+
+/// Global monotonic token generator for registered isolation cleanup hooks.
+/// Starts at 1 so token 0 always represents "no cleanup registered".
+static NEXT_CLEANUP_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_cleanup_token() -> i64 {
+    loop {
+        let raw = NEXT_CLEANUP_TOKEN.fetch_add(1, Ordering::Relaxed);
+        // Mask off the sign bit so tokens are always positive i64s; skip 0 on wrap.
+        let token = (raw & 0x7fff_ffff_ffff_ffff) as i64;
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+/// Captured runtime error from a trapped isolated call or child task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskTrap {
+    pub(crate) message: String,
+    pub(crate) backtrace: String,
+}
+
+/// Log a trapped detached or unawaited isolated child task to stderr once.
+#[cold]
+#[inline(never)]
+pub(crate) fn log_detached_task_trap(trap: &TaskTrap) {
+    eprintln!("pith runtime error in detached task: {}", trap.message);
+    if !trap.backtrace.is_empty() {
+        eprintln!("{}", trap.backtrace);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CleanupEntry {
+    token: i64,
+    closure: i64,
+}
+
+impl CleanupEntry {
+    const EMPTY: Self = Self {
+        token: 0,
+        closure: 0,
+    };
+}
 
 /// one catch frame. `sp` is the stack pointer `isolate_enter` saved after
 /// pushing the callee-saved registers, and `isolate_resume` restores it.
@@ -42,6 +93,8 @@ pub(crate) struct Frame {
     /// `Cow<'static, str>` allows static trap messages (e.g. from SIGILL)
     /// to unwind without allocating on the heap inside a signal handler.
     message: Option<Cow<'static, str>>,
+    /// pre-formatted stack trace propagated from a trapped child task on `await`.
+    propagated_backtrace: Option<String>,
     /// the mutexes the call locked and has not unlocked, oldest first:
     /// `inline_locks[0..inline_len]` followed by `overflow_locks[..]`.
     /// Each entry pairs the mutex handle with a retained `BlockCount` taken
@@ -52,25 +105,38 @@ pub(crate) struct Frame {
     inline_counts: [MaybeUninit<BlockCount>; INLINE_LOCKS],
     inline_len: u8,
     overflow_locks: Vec<(usize, BlockCount)>,
+    /// registered cleanup hooks (e.g. DB pinned-connection abandoners), oldest first:
+    /// `inline_cleanups[0..inline_cleanup_len]` followed by `overflow_cleanups[..]`.
+    inline_cleanups: [CleanupEntry; INLINE_CLEANUPS],
+    inline_cleanup_len: u8,
+    overflow_cleanups: Vec<CleanupEntry>,
     /// raw captured stack trace written on unwind with zero heap allocations
     /// (safe inside `SIGILL`), symbolized after `isolate_resume` returns.
     trace: MaybeUninit<crate::backtrace::CapturedTrace>,
     has_trace: bool,
+    /// true for the inner guard frame used while running a cleanup callback,
+    /// preventing recursive cleanup registration.
+    is_cleanup_guard: bool,
 }
 
 impl Frame {
     #[inline]
-    fn new(prev: *mut Frame) -> Self {
+    fn new(prev: *mut Frame, is_cleanup_guard: bool) -> Self {
         Self {
             sp: 0,
             prev,
             message: None,
+            propagated_backtrace: None,
             inline_locks: [0; INLINE_LOCKS],
             inline_counts: [const { MaybeUninit::uninit() }; INLINE_LOCKS],
             inline_len: 0,
             overflow_locks: Vec::new(),
+            inline_cleanups: [CleanupEntry::EMPTY; INLINE_CLEANUPS],
+            inline_cleanup_len: 0,
+            overflow_cleanups: Vec::new(),
             trace: MaybeUninit::uninit(),
             has_trace: false,
+            is_cleanup_guard,
         }
     }
 
@@ -188,12 +254,155 @@ impl Frame {
             drop(count);
         }
     }
+
+    #[inline]
+    fn has_cleanups(&self) -> bool {
+        self.inline_cleanup_len != 0 || !self.overflow_cleanups.is_empty()
+    }
+
+    #[inline]
+    fn push_cleanup(&mut self, entry: CleanupEntry) {
+        let len = self.inline_cleanup_len as usize;
+        // Keep chronological oldest-first order so LIFO draining matches registration order.
+        if self.overflow_cleanups.is_empty() && len < INLINE_CLEANUPS {
+            self.inline_cleanups[len] = entry;
+            self.inline_cleanup_len = (len + 1) as u8;
+        } else {
+            self.overflow_cleanups.push(entry);
+        }
+    }
+
+    #[inline]
+    fn pop_cleanup(&mut self, token: i64) -> Option<CleanupEntry> {
+        if !self.overflow_cleanups.is_empty() {
+            if let Some(last) = self.overflow_cleanups.last() {
+                if last.token == token {
+                    return self.overflow_cleanups.pop();
+                }
+            }
+            if let Some(i) = self
+                .overflow_cleanups
+                .iter()
+                .rposition(|e| e.token == token)
+            {
+                return Some(self.overflow_cleanups.remove(i));
+            }
+        }
+        let len = self.inline_cleanup_len as usize;
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        if self.inline_cleanups[last].token == token {
+            self.inline_cleanup_len = last as u8;
+            let entry = self.inline_cleanups[last];
+            self.inline_cleanups[last] = CleanupEntry::EMPTY;
+            return Some(entry);
+        }
+        for i in (0..last).rev() {
+            if self.inline_cleanups[i].token == token {
+                let entry = self.inline_cleanups[i];
+                for j in i..last {
+                    self.inline_cleanups[j] = self.inline_cleanups[j + 1];
+                }
+                self.inline_cleanups[last] = CleanupEntry::EMPTY;
+                self.inline_cleanup_len = last as u8;
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Move all remaining cleanup entries oldest-first into `target`.
+    fn transfer_cleanups_to(&mut self, target: &mut Frame) {
+        let len = self.inline_cleanup_len as usize;
+        self.inline_cleanup_len = 0;
+        for i in 0..len {
+            let entry = self.inline_cleanups[i];
+            self.inline_cleanups[i] = CleanupEntry::EMPTY;
+            target.push_cleanup(entry);
+        }
+        for entry in self.overflow_cleanups.drain(..) {
+            target.push_cleanup(entry);
+        }
+    }
+
+    /// Release all retained cleanup closures without invoking them (normal return
+    /// from the outermost catch frame, or panic drop of a `Frame`).
+    fn release_cleanups(&mut self) {
+        while let Some(entry) = self.overflow_cleanups.pop() {
+            release_cleanup_entry(entry);
+        }
+        while self.inline_cleanup_len > 0 {
+            let idx = (self.inline_cleanup_len - 1) as usize;
+            self.inline_cleanup_len = idx as u8;
+            let entry = self.inline_cleanups[idx];
+            self.inline_cleanups[idx] = CleanupEntry::EMPTY;
+            release_cleanup_entry(entry);
+        }
+    }
+
+    /// Invoke every registered cleanup hook in LIFO order (inside a cleanup-guard
+    /// frame so a trapping cleanup cannot abort remaining cleanups or recurse),
+    /// releasing retained closure handles after each invocation.
+    fn run_cleanups_reverse(&mut self) {
+        while let Some(entry) = self.overflow_cleanups.pop() {
+            invoke_cleanup_entry_guarded(entry);
+        }
+        while self.inline_cleanup_len > 0 {
+            let idx = (self.inline_cleanup_len - 1) as usize;
+            self.inline_cleanup_len = idx as u8;
+            let entry = self.inline_cleanups[idx];
+            self.inline_cleanups[idx] = CleanupEntry::EMPTY;
+            invoke_cleanup_entry_guarded(entry);
+        }
+    }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
         self.release_locks();
+        self.release_cleanups();
     }
+}
+
+fn release_cleanup_entry(entry: CleanupEntry) {
+    if entry.closure != 0 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `Frame` retained one reference to `entry.closure` on push.
+            unsafe { crate::runtime_core::release_closure(entry.closure) };
+        }));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invoke_cleanup_entry_guarded(entry: CleanupEntry) {
+    if entry.closure == 0 {
+        return;
+    }
+    // Detach any enclosing catch frames while running a cleanup callback so a
+    // trap inside cleanup can never unwind into an outer handler frame.
+    let saved = take_frames();
+    struct RestoreFrames(*mut Frame);
+    impl Drop for RestoreFrames {
+        fn drop(&mut self) {
+            set_head(self.0);
+        }
+    }
+    let _restore = RestoreFrames(saved);
+    // SAFETY: `Frame` retained one reference keeping `entry.closure` alive.
+    let func = unsafe { crate::pith_closure_get_fn(entry.closure) };
+    if func != 0 {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `func` came from validated `entry.closure`, retained by this entry.
+            unsafe { run_isolated_raw(func, entry.closure, true) }
+        }));
+        if let Ok(Err(trap)) = res {
+            eprintln!("pith runtime error in isolation cleanup: {}", trap.message);
+        }
+    }
+    release_cleanup_entry(entry);
 }
 
 thread_local! {
@@ -208,12 +417,30 @@ thread_local! {
 
 /// the innermost catch frame of the running task or thread, or null.
 #[inline]
-fn head() -> *mut Frame {
+pub(crate) fn head() -> *mut Frame {
     match crate::concurrency::green::current_task_tls() {
         // SAFETY: the running task's own map, which only it touches.
         Some(map) => unsafe { (*map).isolation as *mut Frame },
         None => thread_frame() as *mut Frame,
     }
+}
+
+/// whether the running task or thread is currently inside an isolation frame
+/// or is itself an isolated child task (so tasks it spawns inherit isolation).
+#[inline]
+pub(crate) fn is_isolated() -> bool {
+    match crate::concurrency::green::current_task_tls() {
+        // SAFETY: the running task's own map, which only it touches.
+        Some(map) => unsafe { (*map).isolation != 0 || (*map).task_isolated },
+        None => thread_frame() != 0,
+    }
+}
+
+/// Return `1` when called inside an active `isolate_call` frame or an isolated
+/// child task, and `0` otherwise.
+#[no_mangle]
+pub extern "C" fn pith_is_isolated() -> i64 {
+    i64::from(is_isolated())
 }
 
 /// the catch frames of the running task or thread, which has none from here on.
@@ -312,21 +539,38 @@ pub extern "C" fn pith_last_error_backtrace() -> *mut i8 {
     }
 }
 
-/// Run the closure `closure` (a pith `fn() -> Int`) behind a catch frame.
-/// Returns the empty string when it returned, or the message of the runtime
-/// error that stopped it, as an owned string.
+fn format_trapped_backtrace(
+    propagated: Option<String>,
+    captured_trace: Option<crate::backtrace::CapturedTrace>,
+) -> String {
+    let local = captured_trace
+        .map(|trace| crate::backtrace::format_trace(&trace))
+        .unwrap_or_default();
+    let local_trimmed = local.trim_end_matches('\n');
+    match propagated {
+        Some(child) if !child.is_empty() => {
+            if let Some(frames) = local_trimmed.strip_prefix("stack trace:\n") {
+                if !frames.is_empty() {
+                    return format!("{child}\nawaited from:\n{frames}");
+                }
+            }
+            child
+        }
+        _ => local_trimmed.to_string(),
+    }
+}
+
+/// Run `func(arg)` behind a fresh catch frame, returning `Ok(result)` on normal
+/// return or `Err(TaskTrap)` on a runtime trap.
 ///
 /// # Safety
-/// `closure` must be a pith closure handle the caller keeps alive for the
-/// call.
-#[no_mangle]
-pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
-    // SAFETY: Caller guarantees `closure` is a live pith closure handle.
-    let func = unsafe { crate::pith_closure_get_fn(closure) };
-    if func == 0 {
-        return crate::runtime_core::pith_cstring_empty();
-    }
-    let mut frame = Frame::new(head());
+/// `func` must be a callable `extern "C" fn(i64) -> i64` entry point accepting `arg`.
+pub(crate) unsafe fn run_isolated_raw(
+    func: i64,
+    arg: i64,
+    is_cleanup_guard: bool,
+) -> Result<i64, TaskTrap> {
+    let mut frame = Frame::new(head(), is_cleanup_guard);
     // Restore the previous isolation frame head even if `run` unwinds via a
     // Rust panic, so neither `THREAD_FRAME` nor a recycled green task's
     // `TlsMap::isolation` can ever retain a dangling stack pointer.
@@ -345,26 +589,30 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
     let head_guard = HeadGuard { prev: frame.prev };
     let fp: *mut Frame = std::ptr::addr_of_mut!(frame);
     set_head(fp);
-    // SAFETY: `fp` points to our live stack frame and `func`/`closure` form a valid pith closure.
-    unsafe { run(fp, func, closure) };
+    // SAFETY: `fp` points to our live stack frame and `func`/`arg` form a valid call.
+    let ret = unsafe { run(fp, func, arg) };
     // SAFETY: `fp` points to our stack-local `frame`.
     let prev = unsafe { (*fp).prev };
     drop(head_guard);
     // SAFETY: `fp` is unlinked from the catch chain and uniquely owned by this stack frame.
-    let (message, captured_trace) = unsafe {
+    let (message, propagated_bt, captured_trace) = unsafe {
         let trace = if (*fp).has_trace {
             Some((*fp).trace.assume_init_read())
         } else {
             None
         };
-        ((*fp).message.take(), trace)
+        (
+            (*fp).message.take(),
+            (*fp).propagated_backtrace.take(),
+            trace,
+        )
     };
     match message {
         None => {
-            clear_last_backtrace();
-            // a call that returned holding a lock leaves it held, as any
-            // function may. an enclosing frame takes the entries (and their
-            // retained counts) over, so a failure further out still finds them.
+            // a call that returned holding a lock or cleanup hook leaves it
+            // live, as any function may. an enclosing frame takes the entries
+            // over so a failure further out still cleans them up; the outermost
+            // frame drops its retained handles without unlocking or invoking.
             // SAFETY: `fp` is uniquely owned; `prev` (if non-null) is live on this stack.
             unsafe {
                 if (*fp).has_locks() {
@@ -374,32 +622,84 @@ pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
                         (*fp).release_locks();
                     }
                 }
+                if (*fp).has_cleanups() {
+                    if !prev.is_null() {
+                        (*fp).transfer_cleanups_to(&mut *prev);
+                    } else {
+                        (*fp).release_cleanups();
+                    }
+                }
             }
-            crate::runtime_core::pith_cstring_empty()
+            Ok(ret)
         }
         Some(message) => {
             // SAFETY: `fp` is uniquely owned by this stack frame; every recorded
-            // lock carries a retained `BlockCount` keeping it alive across unlock.
+            // lock carries a retained `BlockCount` keeping it alive across unlock,
+            // and cleanup hooks run LIFO after mutexes are unlocked.
             unsafe {
                 (*fp).unlock_all_reverse();
+                (*fp).run_cleanups_reverse();
             }
-            if let Some(trace) = captured_trace {
-                let formatted = crate::backtrace::format_trace(&trace);
-                let trimmed = formatted.trim_end_matches('\n');
-                set_last_backtrace(trimmed.to_string());
-            } else {
+            let backtrace = format_trapped_backtrace(propagated_bt, captured_trace);
+            Err(TaskTrap {
+                message: message.into_owned(),
+                backtrace,
+            })
+        }
+    }
+}
+
+/// Run a Pith task closure `closure_handle` (`fn() -> i64`) behind a fresh catch
+/// frame. Used by isolated child tasks on both the green and OS-thread backends.
+///
+/// # Safety
+/// `closure_handle` must be a valid Pith closure handle kept alive for the call.
+pub(crate) unsafe fn run_isolated_closure(closure_handle: i64) -> Result<i64, TaskTrap> {
+    // SAFETY: Caller guarantees `closure_handle` is a live pith closure handle.
+    let func = unsafe { crate::pith_closure_get_fn(closure_handle) };
+    if func == 0 {
+        return Ok(0);
+    }
+    // SAFETY: `func` came from validated `closure_handle`, kept alive by caller.
+    unsafe { run_isolated_raw(func, closure_handle, false) }
+}
+
+/// Run the closure `closure` (a pith `fn() -> Int`) behind a catch frame.
+/// Returns the empty string when it returned, or the message of the runtime
+/// error that stopped it, as an owned string.
+///
+/// # Safety
+/// `closure` must be a pith closure handle the caller keeps alive for the
+/// call.
+#[no_mangle]
+pub unsafe extern "C" fn pith_isolate_call(closure: i64) -> *mut i8 {
+    // SAFETY: Caller guarantees `closure` is a live pith closure handle.
+    let func = unsafe { crate::pith_closure_get_fn(closure) };
+    if func == 0 {
+        return crate::runtime_core::pith_cstring_empty();
+    }
+    // SAFETY: `func` came from validated `closure`, kept alive by caller.
+    match unsafe { run_isolated_raw(func, closure, false) } {
+        Ok(_) => {
+            clear_last_backtrace();
+            crate::runtime_core::pith_cstring_empty()
+        }
+        Err(trap) => {
+            if trap.backtrace.is_empty() {
                 clear_last_backtrace();
+            } else {
+                set_last_backtrace(trap.backtrace);
             }
-            crate::runtime_core::pith_strdup_string(&message)
+            crate::runtime_core::pith_strdup_string(&trap.message)
         }
     }
 }
 
 /// call `func(closure)` behind the frame `fp`.
 #[inline(always)]
-unsafe fn run(fp: *mut Frame, func: i64, closure: i64) {
+unsafe fn run(fp: *mut Frame, func: i64, closure: i64) -> i64 {
     // SAFETY: Caller guarantees `fp` is a live catch frame and `func`/`closure` are callable.
-    unsafe { isolate_enter(std::ptr::addr_of_mut!((*fp).sp), func, closure) };
+    unsafe { isolate_enter(std::ptr::addr_of_mut!((*fp).sp), func, closure) }
 }
 
 /// whether this target has a catch frame. without one, `isolate_enter` is a
@@ -532,6 +832,42 @@ pub(crate) fn fail(message: String) -> ! {
     unsafe { unwind_to_frame(frame, Cow::Owned(message), std::ptr::null(), fp) }
 }
 
+/// Re-raise a runtime error captured from a trapped child task on `await`.
+/// Preserves the child's error message and formatted stack trace (appending the
+/// awaiter's stack trace when backtraces are enabled).
+///
+/// The caller must hold nothing that needs a drop: the jump skips its frame.
+#[cold]
+#[inline(never)]
+pub(crate) fn fail_propagated(trap: TaskTrap) -> ! {
+    let frame = head();
+    let fp = crate::backtrace::current_fp();
+    if frame.is_null() || !CATCHES {
+        eprintln!("pith runtime error: {}", trap.message);
+        if !trap.backtrace.is_empty() {
+            eprintln!("{}", trap.backtrace);
+        } else if crate::backtrace::is_enabled() {
+            // SAFETY: null `ctx` captures from `fp`.
+            let trace = unsafe { capture_for_failure(std::ptr::null(), fp, 0) };
+            crate::backtrace::write_backtrace_raw(&trace);
+        }
+        // panic-guard: a propagated runtime error outside an isolated call stops the program.
+        std::process::exit(1);
+    }
+    let TaskTrap { message, backtrace } = trap;
+    let propagated = if backtrace.is_empty() {
+        drop(backtrace);
+        None
+    } else {
+        Some(backtrace)
+    };
+    // SAFETY: a frame on the chain belongs to a live isolation call below us on this stack.
+    unsafe {
+        (*frame).propagated_backtrace = propagated;
+        unwind_to_frame(frame, Cow::Owned(message), std::ptr::null(), fp)
+    }
+}
+
 #[cfg(pith_asan)]
 extern "C" {
     fn __asan_handle_no_return();
@@ -589,6 +925,76 @@ pub(crate) fn note_unlock(handle: usize) -> Option<BlockCount> {
     }
 }
 
+#[inline(never)]
+unsafe fn push_pith_cleanup_slow(frame: *mut Frame, closure: i64) -> i64 {
+    // SAFETY: Caller guarantees `frame` is the running task's live catch frame.
+    if unsafe { (*frame).is_cleanup_guard } {
+        return 0;
+    }
+    // SAFETY: Validate the closure before retaining so garbage handles are ignored.
+    if unsafe { crate::pith_closure_get_fn(closure) } == 0 {
+        return 0;
+    }
+    // SAFETY: `closure` was just validated as a live Pith closure handle.
+    unsafe { crate::pith_closure_retain(closure) };
+    let token = next_cleanup_token();
+    // SAFETY: `frame` is the running task's own live catch frame.
+    unsafe {
+        (*frame).push_cleanup(CleanupEntry { token, closure });
+    }
+    token
+}
+
+#[inline(never)]
+unsafe fn pop_cleanup_slow(mut frame: *mut Frame, token: i64) {
+    while !frame.is_null() {
+        // SAFETY: frames on the chain are live, as in `fail`.
+        if let Some(entry) = unsafe { (*frame).pop_cleanup(token) } {
+            release_cleanup_entry(entry);
+            return;
+        }
+        // SAFETY: frames on the chain are live, as in `fail`.
+        frame = unsafe { (*frame).prev };
+    }
+}
+
+/// Register a Pith `fn()` cleanup closure on the active isolation frame.
+/// Returns a positive token to pass to [`pith_isolate_pop_cleanup`] on normal
+/// teardown, or `0` when no isolation frame is active (or inside a cleanup guard).
+///
+/// The frame retains one reference to `closure` while registered and releases
+/// it on pop, normal outermost return, or after running it on a trap.
+///
+/// # Safety
+/// `closure` must be a valid Pith `fn()` closure handle (or 0).
+#[no_mangle]
+pub unsafe extern "C" fn pith_isolate_push_cleanup(closure: i64) -> i64 {
+    if closure == 0 {
+        return 0;
+    }
+    let frame = head();
+    if frame.is_null() {
+        return 0;
+    }
+    // SAFETY: `frame` is the running task's live catch frame.
+    unsafe { push_pith_cleanup_slow(frame, closure) }
+}
+
+/// Remove a previously registered cleanup hook from the active isolation frame
+/// chain (releasing its retained closure handle if any). No-op when `token == 0`
+/// or no matching entry is found.
+#[no_mangle]
+pub extern "C" fn pith_isolate_pop_cleanup(token: i64) {
+    if token == 0 {
+        return;
+    }
+    let frame = head();
+    if !frame.is_null() {
+        // SAFETY: frames on the chain are live, as in `fail`.
+        unsafe { pop_cleanup_slow(frame, token) };
+    }
+}
+
 // `isolate_enter(sp_slot, func, closure)` pushes the callee-saved registers,
 // stores the stack pointer in `*sp_slot` and calls `func(closure)`. it returns
 // normally when the call does. `isolate_resume(sp)` is the other way out: it
@@ -598,7 +1004,7 @@ pub(crate) fn note_unlock(handle: usize) -> Option<BlockCount> {
 
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn isolate_enter(sp_slot: *mut usize, func: i64, closure: i64) {
+unsafe extern "C" fn isolate_enter(sp_slot: *mut usize, func: i64, closure: i64) -> i64 {
     core::arch::naked_asm!(
         "push rbp",
         "mov rbp, rsp",
@@ -635,13 +1041,14 @@ unsafe extern "C" fn isolate_resume(sp: usize) -> ! {
         "pop r12",
         "pop rbx",
         "pop rbp",
+        "xor eax, eax",
         "ret",
     )
 }
 
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
-unsafe extern "C" fn isolate_enter(sp_slot: *mut usize, func: i64, closure: i64) {
+unsafe extern "C" fn isolate_enter(sp_slot: *mut usize, func: i64, closure: i64) -> i64 {
     core::arch::naked_asm!(
         "stp x29, x30, [sp, #-160]!",
         "mov x29, sp",
@@ -687,16 +1094,17 @@ unsafe extern "C" fn isolate_resume(sp: usize) -> ! {
         "ldp x21, x22, [sp, #32]",
         "ldp x19, x20, [sp, #16]",
         "ldp x29, x30, [sp], #160",
+        "mov x0, #0",
         "ret",
     )
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe extern "C" fn isolate_enter(_sp_slot: *mut usize, func: i64, closure: i64) {
+unsafe extern "C" fn isolate_enter(_sp_slot: *mut usize, func: i64, closure: i64) -> i64 {
     // SAFETY: Caller guarantees `func` is a valid closure entry point for the pith closure ABI.
     // panic-guard: calling a compiler-emitted closure body through the pith closure abi.
     let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(func as usize) };
-    f(closure);
+    f(closure)
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -720,7 +1128,7 @@ mod tests {
     extern "C" fn nested(_closure: i64) -> i64 {
         let fp = head();
         assert!(!fp.is_null());
-        let mut inner = Frame::new(fp);
+        let mut inner = Frame::new(fp, false);
         let ip: *mut Frame = &mut inner;
         set_head(ip);
         unsafe { run(ip, fails as *const () as usize as i64, 0) };
@@ -730,7 +1138,7 @@ mod tests {
     }
 
     fn call(func: extern "C" fn(i64) -> i64) -> Option<String> {
-        let mut frame = Frame::new(head());
+        let mut frame = Frame::new(head(), false);
         let fp: *mut Frame = &mut frame;
         set_head(fp);
         unsafe { run(fp, func as usize as i64, 0) };
@@ -779,7 +1187,7 @@ mod tests {
         use crate::concurrency::sync_handle::pith_sync_release;
 
         let mutexes: Vec<_> = (0..6).map(|_| pith_mutex_new()).collect();
-        let mut frame = Frame::new(head());
+        let mut frame = Frame::new(head(), false);
         let fp: *mut Frame = &mut frame;
         set_head(fp);
 
@@ -833,12 +1241,12 @@ mod tests {
         use crate::concurrency::sync_handle::pith_sync_release;
 
         let mutexes: Vec<_> = (0..5).map(|_| pith_mutex_new()).collect();
-        let mut outer = Frame::new(head());
+        let mut outer = Frame::new(head(), false);
         let op: *mut Frame = &mut outer;
         set_head(op);
         unsafe { pith_mutex_lock(mutexes[0]) };
 
-        let mut inner = Frame::new(op);
+        let mut inner = Frame::new(op, false);
         let ip: *mut Frame = &mut inner;
         set_head(ip);
         for &m in &mutexes[1..5] {
@@ -862,5 +1270,196 @@ mod tests {
                 pith_sync_release(m as i64);
             }
         }
+    }
+
+    extern "C" fn record_order_cleanup(closure: i64) -> i64 {
+        let log_ptr = unsafe { crate::pith_closure_get_env(closure, 0) } as *const std::sync::Mutex<Vec<i64>>;
+        let id = unsafe { crate::pith_closure_get_env(closure, 1) };
+        let mutex_handle = unsafe { crate::pith_closure_get_env(closure, 2) } as *mut crate::concurrency::mutex::PithMutexHandle;
+        if !mutex_handle.is_null() {
+            // Proves held mutexes were unlocked BEFORE cleanup hooks run.
+            unsafe {
+                crate::concurrency::mutex::pith_mutex_lock(mutex_handle);
+                crate::concurrency::mutex::pith_mutex_unlock(mutex_handle);
+            }
+        }
+        unsafe { (*log_ptr).lock().unwrap().push(id) };
+        0
+    }
+
+    fn make_cleanup_closure(
+        log: &std::sync::Mutex<Vec<i64>>,
+        id: i64,
+        mutex: *mut crate::concurrency::mutex::PithMutexHandle,
+    ) -> i64 {
+        let c = crate::pith_closure_new(record_order_cleanup as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(c, 0, (log as *const std::sync::Mutex<Vec<i64>>) as i64);
+            crate::pith_closure_set_env(c, 1, id);
+            crate::pith_closure_set_env(c, 2, mutex as i64);
+        }
+        c
+    }
+
+    #[test]
+    fn cleanup_hooks_run_lifo_after_mutex_unlock_and_pop_works() {
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::concurrency::sync_handle::pith_sync_release;
+
+        let log = std::sync::Mutex::new(Vec::<i64>::new());
+        let mu = pith_mutex_new();
+
+        extern "C" fn body(closure: i64) -> i64 {
+            let log_ptr = unsafe { crate::pith_closure_get_env(closure, 0) } as *const std::sync::Mutex<Vec<i64>>;
+            let mu = unsafe { crate::pith_closure_get_env(closure, 1) } as *mut crate::concurrency::mutex::PithMutexHandle;
+            let log = unsafe { &*log_ptr };
+            unsafe { pith_mutex_lock(mu) };
+            // Push 4 hooks (2 inline + 2 overflow), pop #2 before trapping.
+            let c1 = make_cleanup_closure(log, 1, mu);
+            let c2 = make_cleanup_closure(log, 2, std::ptr::null_mut());
+            let c3 = make_cleanup_closure(log, 3, std::ptr::null_mut());
+            let c4 = make_cleanup_closure(log, 4, std::ptr::null_mut());
+            let t1 = unsafe { pith_isolate_push_cleanup(c1) };
+            let t2 = unsafe { pith_isolate_push_cleanup(c2) };
+            let t3 = unsafe { pith_isolate_push_cleanup(c3) };
+            let t4 = unsafe { pith_isolate_push_cleanup(c4) };
+            assert!(t1 > 0 && t2 > t1 && t3 > t2 && t4 > t3);
+            // Release caller's references so Frame owns the sole reference to each.
+            unsafe {
+                crate::pith_closure_release(c1);
+                crate::pith_closure_release(c2);
+                crate::pith_closure_release(c3);
+                crate::pith_closure_release(c4);
+            }
+            pith_isolate_pop_cleanup(t2);
+            fail(String::from("cleanup-trap"))
+        }
+
+        let c = crate::pith_closure_new(body as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(c, 0, (&log as *const std::sync::Mutex<Vec<i64>>) as i64);
+            crate::pith_closure_set_env(c, 1, mu as i64);
+        }
+        let err = unsafe { run_isolated_closure(c) }.unwrap_err();
+        unsafe { crate::pith_closure_release(c) };
+        assert_eq!(err.message, "cleanup-trap");
+        assert_eq!(*log.lock().unwrap(), vec![4, 3, 1]);
+
+        unsafe {
+            pith_mutex_lock(mu);
+            pith_mutex_unlock(mu);
+            pith_sync_release(mu as i64);
+        }
+    }
+
+    #[test]
+    fn nested_cleanups_transfer_on_normal_return_and_outermost_releases_without_running() {
+        let log = std::sync::Mutex::new(Vec::<i64>::new());
+
+        extern "C" fn inner_registers(closure: i64) -> i64 {
+            let log = unsafe { &*(crate::pith_closure_get_env(closure, 0) as *const std::sync::Mutex<Vec<i64>>) };
+            let hook = make_cleanup_closure(log, 99, std::ptr::null_mut());
+            let tok = unsafe { pith_isolate_push_cleanup(hook) };
+            assert!(tok > 0);
+            unsafe { crate::pith_closure_release(hook) };
+            0
+        }
+
+        extern "C" fn outer_traps(closure: i64) -> i64 {
+            let log_addr = unsafe { crate::pith_closure_get_env(closure, 0) };
+            let inner = crate::pith_closure_new(inner_registers as *const () as usize as i64);
+            unsafe { crate::pith_closure_set_env(inner, 0, log_addr) };
+            assert!(unsafe { run_isolated_closure(inner) }.is_ok());
+            unsafe { crate::pith_closure_release(inner) };
+            fail(String::from("outer-boom"))
+        }
+
+        let outer = crate::pith_closure_new(outer_traps as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(outer, 0, (&log as *const std::sync::Mutex<Vec<i64>>) as i64) };
+        let err = unsafe { run_isolated_closure(outer) }.unwrap_err();
+        unsafe { crate::pith_closure_release(outer) };
+        assert_eq!(err.message, "outer-boom");
+        assert_eq!(*log.lock().unwrap(), vec![99]);
+
+        // Outermost normal return must release the closure without calling it.
+        log.lock().unwrap().clear();
+        let ok_outer = crate::pith_closure_new(inner_registers as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(ok_outer, 0, (&log as *const std::sync::Mutex<Vec<i64>>) as i64) };
+        assert!(unsafe { run_isolated_closure(ok_outer) }.is_ok());
+        unsafe { crate::pith_closure_release(ok_outer) };
+        assert!(log.lock().unwrap().is_empty());
+
+        // Unisolated push returns 0 and does not retain.
+        assert_eq!(pith_is_isolated(), 0);
+        let uniso = make_cleanup_closure(&log, 7, std::ptr::null_mut());
+        assert_eq!(unsafe { pith_isolate_push_cleanup(uniso) }, 0);
+        unsafe { crate::pith_closure_release(uniso) };
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn trapping_cleanup_cannot_recurse_or_skip_remaining_cleanups() {
+        let log = std::sync::Mutex::new(Vec::<i64>::new());
+
+        extern "C" fn bad_cleanup(closure: i64) -> i64 {
+            let log = unsafe { &*(crate::pith_closure_get_env(closure, 0) as *const std::sync::Mutex<Vec<i64>>) };
+            // Attempting to push another cleanup inside a cleanup guard must be rejected.
+            let nested = make_cleanup_closure(log, 777, std::ptr::null_mut());
+            let tok = unsafe { pith_isolate_push_cleanup(nested) };
+            assert_eq!(tok, 0);
+            unsafe { crate::pith_closure_release(nested) };
+            fail(String::from("bad-cleanup-boom"))
+        }
+
+        extern "C" fn body(closure: i64) -> i64 {
+            let log_addr = unsafe { crate::pith_closure_get_env(closure, 0) };
+            let log = unsafe { &*(log_addr as *const std::sync::Mutex<Vec<i64>>) };
+            let good = make_cleanup_closure(log, 10, std::ptr::null_mut());
+            let bad = crate::pith_closure_new(bad_cleanup as *const () as usize as i64);
+            unsafe { crate::pith_closure_set_env(bad, 0, log_addr) };
+            let _ = unsafe { pith_isolate_push_cleanup(good) };
+            let _ = unsafe { pith_isolate_push_cleanup(bad) };
+            unsafe {
+                crate::pith_closure_release(good);
+                crate::pith_closure_release(bad);
+            }
+            fail(String::from("primary-boom"))
+        }
+
+        let c = crate::pith_closure_new(body as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(c, 0, (&log as *const std::sync::Mutex<Vec<i64>>) as i64) };
+        let err = unsafe { run_isolated_closure(c) }.unwrap_err();
+        unsafe { crate::pith_closure_release(c) };
+        assert_eq!(err.message, "primary-boom");
+        // Even though `bad` trapped, `good` (registered earlier) still ran and `777` never did.
+        assert_eq!(*log.lock().unwrap(), vec![10]);
+    }
+
+    #[test]
+    fn fail_propagated_preserves_message_and_backtrace() {
+        extern "C" fn reraiser(_closure: i64) -> i64 {
+            fail_propagated(TaskTrap {
+                message: String::from("child trap"),
+                backtrace: String::from("stack trace:\n  at child_worker (app.pith:42)"),
+            })
+        }
+
+        let c = crate::pith_closure_new(reraiser as *const () as usize as i64);
+        let msg_ptr = unsafe { pith_isolate_call(c) };
+        unsafe { crate::pith_closure_release(c) };
+        let msg = unsafe { std::ffi::CStr::from_ptr(msg_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { crate::runtime_core::pith_cstring_release(msg_ptr) };
+        assert_eq!(msg, "child trap");
+
+        let bt_ptr = pith_last_error_backtrace();
+        let bt = unsafe { std::ffi::CStr::from_ptr(bt_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { crate::runtime_core::pith_cstring_release(bt_ptr) };
+        assert!(bt.contains("at child_worker (app.pith:42)"), "got bt: {bt}");
     }
 }

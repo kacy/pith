@@ -181,8 +181,29 @@ counting, but nothing reads it any more. Get a new one after.
 | `rpc_client_duration_ms` | `rpc_method` | gRPC client calls |
 | `db_queries_total` | `driver`, `op`, `status` | Postgres and MySQL |
 | `db_query_duration_ms` | `driver`, `op` | Postgres and MySQL |
+| `process_resident_memory_bytes` | none | `std.prometheus` and `std.obs` |
+| `process_virtual_memory_bytes` | none | `std.prometheus` and `std.obs` |
 
 [Web apps](web.md#metrics) lists a few more that `std.web` keeps.
+
+### Runtime memory metrics
+
+`std.prometheus` updates `process_resident_memory_bytes` and `process_virtual_memory_bytes`
+on every scrape through `prometheus.record_runtime_metrics()`. That covers `prometheus.serve()`,
+`prometheus.metrics_response()`, and the default `GET /metrics` route on `web.new()`.
+`std.obs` calls the same helper before each OTLP metric flush.
+
+Two startup switches add extra runtime gauges without overhead when left off:
+
+- `PITH_CYCLE_GC=1` adds `pith_cycle_gc_collections`, `pith_cycle_gc_reclaimed`,
+  `pith_cycle_gc_suspects_buffered`, and `pith_cycle_gc_suspects_overflowed`.
+- `PITH_PERF_STATS=1` adds `pith_runtime_live_structs`, `pith_runtime_live_strings`,
+  `pith_runtime_live_lists`, `pith_runtime_live_bytes`, and `pith_runtime_live_channels`.
+
+Allocation-site sampling (`PITH_ALLOC_SITES=<n>`) is kept out of Prometheus and OTLP
+metrics because function names create high-cardinality series. Call
+`debug.alloc_sites_report()` from [`std.debug`](tooling_stdlib.md#inspect-memory-and-allocation-sites)
+when you need a live breakdown.
 
 **Note:** the `http_client_` and `rpc_client_` metrics are only recorded while tracing is
 on. If you use Prometheus without a collector, call `trace.set_active(true)` at startup.

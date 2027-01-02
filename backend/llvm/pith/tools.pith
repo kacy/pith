@@ -49,6 +49,8 @@ pub struct Tools:
     compile_only: String
     # whether the address sanitizer, which is a pass of clang's own, is on
     has_checks: Bool
+    # whether full DWARF debug info is on
+    debug_info: Bool = false
 
 # a setting that is a count.
 pub fn count_setting(name: String, otherwise: Int) -> Int!:
@@ -66,7 +68,7 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     # turns `min` and `max` in a loop into jumps, which is much slower when the cpu can't
     # predict them
     tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
-    return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
+    return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"), runtime.is_on("debug_info"))
 
 # the file of this program. on linux, /proc/self/exe opens the running binary even when another
 # file has taken its path; elsewhere current_exe resolves the executable path reliably.
@@ -135,18 +137,20 @@ impl Tools:
                 Step("bc", self.llvm.tool("opt"), "-passes={CHEAP_PASSES}"),
                 Step("s", self.llvm.tool("llc"), "-O0 {frame} -relocation-model=pic -filetype=asm")
             ]
-        checks := if self.has_checks: "-fsanitize=address" else: ""
-        options := "-S -fPIC -Wno-override-module {self.level} {self.target} {self.compile_only} {checks}"
+        debug := if self.debug_info: " -ffile-compilation-dir=." else: ""
+        checks := if self.has_checks: " -fsanitize=address" else: ""
+        options := "-S -fPIC -Wno-override-module {self.level} {self.target} {self.compile_only}{debug}{checks}"
         return [Step("s", self.llvm.tool("clang"), options)]
 
     # an arm assembler refuses instructions that its cpu lacks, so it gets the target too.
     fn to_object() -> Step:
-        return Step("o", self.llvm.tool("clang"), "-c {self.target}")
+        debug := if self.debug_info: " -ffile-compilation-dir=." else: ""
+        return Step("o", self.llvm.tool("clang"), "-c {self.target}{debug}")
 
     # the same tools for a build that keeps its objects. such a build starts only when clang has no
     # configuration file, and with this option one that comes later changes nothing either.
     fn without_configuration() -> Tools:
-        return Tools(self.llvm, self.jobs, self.level, "--no-default-config {self.target}", self.compile_only, self.has_checks)
+        return Tools(self.llvm, self.jobs, self.level, "--no-default-config {self.target}", self.compile_only, self.has_checks, self.debug_info)
 
     # what clang says that it is and does with these options: its version, the target, the cpu
     # with its features, the assembler step, and the configuration files that it reads.
@@ -190,7 +194,8 @@ impl Tools:
             return none
         if description.contains(CONFIGURATION):
             return none
-        return Makers(directory, files, "{hash.sha256_hex(program)}\n{files.len()}\n{files}{description}", limit)
+        mode := if self.debug_info: "debug\n" else: ""
+        return Makers(directory, files, "{hash.sha256_hex(program)}\n{mode}{files.len()}\n{files}{description}", limit)
 
     # the key of a module's object, or "" when it can't be read. `start` is how long the part of
     # the text is that all modules have.
@@ -254,7 +259,8 @@ impl Tools:
             base := "{directory}/{at}"
             fs.write("{base}.ll", writer.text(at))!
             work := Work(at, base, module.is_cheap, module.is_recursive, writer.table_facts(at))
-            group.go(fn() => tools.compile(ctx, work, start, cache, done))
+            module_start := start + writer.source_header(at).len()
+            group.go(fn() => tools.compile(ctx, work, module_start, cache, done))
         # the tables need the whole program, so this task writes them all, as the
         # assembly comes in
         mut made: Map[Int, String] := {}
@@ -358,3 +364,25 @@ test "identities fails when a required llvm tool is missing and own_program reso
     prog := own_program()
     assert(prog != "")
     assert(fs.exists(prog))
+
+test "debug info passes deterministic compilation dir and separates cache keys":
+    plain := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false, false)
+    debug := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false, true)
+    assert(not plain.to_assembly(false, false)[0].options.contains("-ffile-compilation-dir=."))
+    assert(not plain.to_object().options.contains("-ffile-compilation-dir=."))
+    assert(debug.to_assembly(false, false)[0].options.contains("-ffile-compilation-dir=."))
+    assert(debug.to_object().options.contains("-ffile-compilation-dir=."))
+    kept := debug.without_configuration()
+    assert(kept.to_assembly(false, false)[0].options.contains("-ffile-compilation-dir=."))
+    assert(kept.to_object().options.contains("-ffile-compilation-dir=."))
+    dir := fs.make_temp_dir("pith-tools-dbg-")!
+    defer fs.remove_tree(dir)
+    if let cache = open_cache("{dir}/objects", "", 1):
+        base := "{dir}/0"
+        fs.write("{base}.ll", "start\nthe module !1007")!
+        work := Work(0, base, false, false, "app.pith")
+        k_plain := plain.key_of(work, plain.to_assembly(false, false), 6, cache)
+        k_debug := debug.key_of(work, debug.to_assembly(false, false), 6, cache)
+        assert(k_plain != "" and k_debug != "" and k_plain != k_debug)
+    else:
+        assert(false)

@@ -10,6 +10,8 @@ from loops import Counted, calls_out, counted_loops, small_loops
 from lowering import Lowering
 from program import is_opaque
 from runtime_info import Container, read_kind
+from text import byte_at
+from traces import DebugType
 
 # a list, bytes or string variable whose header a loop reads.
 struct HeaderRead:
@@ -67,15 +69,65 @@ impl Lowering:
             self.variables.add(name)
             self.stores[name] = [-1]
             self.set("{i}", value)
+        mut local_order: List[String] := []
+        mut local_lines: Map[String, Int] := {}
+        mut array_locals: List[(String, Int, Int)] := []
+        mut seen_arrays: Set[String] := {}
+        mut cur_line := self.program.sources.functions[self.number].line
         for instruction, line in self.code:
-            if let Instruction.Store(name, _) = instruction:
-                self.stores.get_or_insert(name, []).push(line)
-                if not self.program.globals.contains_key(name) and not self.variables.contains(name):
-                    self.reserve("%\"x.{name}\"", "i64", 8)
-                    self.statement("store i64 0, ptr %\"x.{name}\", align 8")
-                    self.variables.add(name)
+            match instruction:
+                Instruction.Location(at) => cur_line = at
+                Instruction.ArrayRoom(name, size) =>
+                    if not seen_arrays.contains(name):
+                        seen_arrays.add(name)
+                        array_locals.push((name, size, cur_line))
+                Instruction.Store(name, _) =>
+                    self.stores.get_or_insert(name, []).push(line)
+                    if not self.program.globals.contains_key(name) and not self.variables.contains(name):
+                        self.reserve("%\"x.{name}\"", "i64", 8)
+                        self.statement("store i64 0, ptr %\"x.{name}\", align 8")
+                        self.variables.add(name)
+                        local_order.push(name)
+                        local_lines[name] = cur_line
+                _ => ()
         self.float_variables = find_float_variables(self.code, self.variables)
         self.find_literal_variables()
+        if self.runtime.is_on("debug_info"):
+            self.emit_debug_variables(local_order, local_lines, array_locals)
+
+    # emit DWARF variable metadata and entry-block #dbg_declare / #dbg_value records
+    # for user parameters and non-temp locals.
+    fn emit_debug_variables(local_order: List[String], local_lines: Map[String, Int], array_locals: List[(String, Int, Int)]):
+        def_line := self.program.sources.functions[self.number].line
+        entry_loc := self.program.sources.place(self.number, def_line, 0)
+        mut arg_num := 0
+        for name, i in self.function.params:
+            if name == "" or name.starts_with("__"):
+                continue
+            arg_num += 1
+            display := debug_display_name(name)
+            if self.function.arrays.contains_key(i):
+                var_md := self.program.sources.add_variable(self.number, display, arg_num, def_line, DebugType.Pointer)
+                self.declares.write_string_utf8("    #dbg_value(ptr %a{i}, !{var_md}, !DIExpression(), !{entry_loc})\n")
+            elif self.variables.contains(name):
+                kind := if self.float_variables.contains(name): DebugType.Float else: DebugType.Int
+                var_md := self.program.sources.add_variable(self.number, display, arg_num, def_line, kind)
+                self.declares.write_string_utf8("    #dbg_declare(ptr %\"x.{name}\", !{var_md}, !DIExpression(), !{entry_loc})\n")
+        for name in local_order:
+            if name == "" or name.starts_with("__"):
+                continue
+            display := debug_display_name(name)
+            var_line := local_lines.get(name).unwrap_or(def_line)
+            kind := if self.float_variables.contains(name): DebugType.Float else: DebugType.Int
+            var_md := self.program.sources.add_variable(self.number, display, 0, var_line, kind)
+            self.declares.write_string_utf8("    #dbg_declare(ptr %\"x.{name}\", !{var_md}, !DIExpression(), !{entry_loc})\n")
+        for entry in array_locals:
+            (name, size, var_line) := entry
+            if name == "" or name.starts_with("__") or self.function.params.contains(name):
+                continue
+            display := debug_display_name(name)
+            var_md := self.program.sources.add_variable(self.number, display, 0, var_line, DebugType.Array(size))
+            self.declares.write_string_utf8("    #dbg_declare(ptr %\"a.{name}\", !{var_md}, !DIExpression(), !{entry_loc})\n")
 
     fn find_literal_variables():
         for instruction, line in self.code:
@@ -191,6 +243,17 @@ impl Lowering:
         if let loop = self.counted.get(header):
             return loop.is_copied
         return false
+
+# strip a compiler alpha-rename suffix such as `x$1` -> `x`.
+fn debug_display_name(raw: String) -> String:
+    at := raw.last_index_of("$")
+    if at <= 0 or at + 1 >= raw.len():
+        return raw
+    for i in (at + 1)..raw.len():
+        b := byte_at(raw, i)
+        if b < 48 or b > 57:
+            return raw
+    return raw.substring(0, at)
 
 # the instructions in blocks of a loop that can reach a jump back to its header.
 # a block that only runs on the way out cannot change a header before another pass reads it.

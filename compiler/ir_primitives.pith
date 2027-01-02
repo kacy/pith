@@ -723,7 +723,7 @@ fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
 fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     key_kind := ir_type_from_tid(key_tid)
     map_type := match key_kind:
-        "int" => "map_int"
+        "int" | "bool" => "map_int"
         "bytes" => "map_bytes"
         _ => "map"
     eq := ir_emit_collection_eq_start("map_eq", "map_len", a_r, b_r)
@@ -810,11 +810,17 @@ fn ir_emit_some_shell(value_r: Int) -> Int:
 
 # emit a `none` optional value (null pointer).
 pub fn ir_emit_optional_none_value() -> Int:
-    return ir_zero_reg()
+    r := ir_zero_reg()
+    if ir_count_marks:
+        ir_emit("mark holds {r} int")
+    return r
 
 # wrap `value_r` in a non-owning Some shell.
 pub fn ir_emit_optional_some_value(value_r: Int) -> Int:
-    return ir_emit_some_shell(value_r)
+    tuple_r := ir_emit_some_shell(value_r)
+    if ir_count_marks:
+        ir_emit("mark holds {tuple_r} int")
+    return tuple_r
 
 # atomically upgrade a weak local pointer into an owning `T?` optional.
 pub fn ir_emit_weak_read(raw_r: Int) -> Int:

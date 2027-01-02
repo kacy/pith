@@ -98,6 +98,10 @@ fn wants_json() -> Bool:
     setting := env("PITH_TEST_JSON")
     return setting != "" and setting != "0"
 
+fn wants_timings() -> Bool:
+    setting := env("PITH_TEST_TIMINGS")
+    return setting != "" and setting != "0"
+
 fn json(text: String) -> String:
     quoted := bytes.buffer()
     quoted.write_json_text(text, QUOTE, 1, QUOTE, 1)
@@ -134,10 +138,13 @@ impl Test:
 
     # print what became of the test: `shown` for people, or a record. the place is JSON too
     fn report(outcome: String, shown: String, message: String?, place: String):
+        took := max((time_nanos() - self.started) / NANOS_PER_MS, 0)
         if not wants_json():
-            print("  {self.name} ... {shown}")
+            if wants_timings():
+                print("  {self.name} ... {shown} ({took}ms)")
+            else:
+                print("  {self.name} ... {shown}")
             return
-        took := (time_nanos() - self.started) / NANOS_PER_MS
         print("{{\"type\":\"test\",\"name\":{json(self.name)},\"file\":{json(self.file)},\"tags\":{json_list(tag_list(self.tags))},\"outcome\":\"{outcome}\",\"duration_ms\":{took},\"message\":{json_or_null(message)},\"position\":{place}}}")
 
     # wait for the test's process, and count the test

@@ -14,6 +14,7 @@
 # functions.
 
 import std.bytes as bytes
+import std.os.path as paths
 from ir import number
 from text import byte_at, lines_of
 from std.bytes import ByteBuffer
@@ -23,7 +24,16 @@ from std.bytes import ByteBuffer
 UNIT := 1000
 SCOPES := 1004
 
-# the metadata numbers of loops start here, above those of the places.
+# debug-only metadata numbers stay inside [UNIT, LOOPS) so `with_own_numbers` normalizes them.
+DEBUG_TYPE_INT := 500000000
+DEBUG_TYPE_FLOAT := 500000001
+DEBUG_TYPE_PTR := 500000002
+DEBUG_TYPE_U8 := 500000003
+DEBUG_FILES := 500000010
+DEBUG_VARS := 600000000
+DEBUG_ARRAYS := 700000000
+
+# the metadata numbers of loops start here, above those of the places and debug metadata.
 LOOPS := 1000000000
 
 # how `pack_loc` in runtime/src/backtrace.rs packs a file and a line into 32 bits.
@@ -33,12 +43,30 @@ MAX_FILE := 4094
 # from here on, such a number is the one of a place. a module has far fewer than a million.
 PLACE := (MAX_FILE + 1) * LINES
 
+# the debug type of a parameter or local variable.
+pub enum DebugType:
+    Int
+    Float
+    Pointer
+    Array(Int)
+
+# a user parameter or local variable recorded for DWARF debug info.
+pub struct DebugVariable:
+    pub function: Int
+    pub name: String
+    # 1-based parameter index, or 0 for a local variable
+    pub arg: Int
+    pub line: Int
+    pub kind: DebugType
+
 # what the traces say about one function.
 pub struct SourceFunction:
     # empty for a function that has no frame
     pub name: String
     pub file: Int
     pub line: Int
+    # llvm symbol name without leading '@' or quotes, populated by modules.pith
+    pub symbol: String = ""
 
 # a line of a function. `caller` is the place it was inlined at, or 0.
 struct Place:
@@ -62,6 +90,13 @@ pub struct Sources:
     loops: Int = 0
     # whether these are the sources of the library
     pub is_library: Bool = false
+    # whether full DWARF debug info is emitted alongside Pith backtrace tables
+    pub debug_info: Bool = false
+    # user parameters and locals recorded during lowering, indexed from DEBUG_VARS
+    variables: List[DebugVariable] = []
+    # distinct byte sizes of fixed-size array variables, indexed from DEBUG_ARRAYS
+    array_sizes: List[Int] = []
+    array_size_ids: Map[Int, Int] = {}
 
 # sources with nothing in them yet.
 pub fn new_sources() -> Sources:
@@ -162,9 +197,40 @@ impl Sources:
         self.loops += 1
         return LOOPS + self.loops
 
+    # record a user parameter or local variable and return its metadata number.
+    pub fn add_variable(function: Int, name: String, arg: Int, line: Int, kind: DebugType) -> Int:
+        if let DebugType.Array(size) = kind:
+            if size > 0:
+                _arr := self.array_type_node(size)
+        id := DEBUG_VARS + self.variables.len()
+        self.variables.push(DebugVariable(function: function, name: name, arg: arg, line: line, kind: kind))
+        return id
+
+    fn file_node(file: Int) -> Int:
+        return DEBUG_FILES + file
+
+    fn array_type_node(size: Int) -> Int:
+        if size <= 0:
+            return DEBUG_TYPE_PTR
+        if let index = self.array_size_ids.get(size):
+            return DEBUG_ARRAYS + index
+        index := self.array_sizes.len()
+        self.array_sizes.push(size)
+        self.array_size_ids[size] = index
+        return DEBUG_ARRAYS + index
+
+    fn type_node(kind: DebugType) -> Int:
+        return match kind:
+            DebugType.Int => DEBUG_TYPE_INT
+            DebugType.Float => DEBUG_TYPE_FLOAT
+            DebugType.Pointer => DEBUG_TYPE_PTR
+            DebugType.Array(size) => self.array_type_node(size)
+
     # the debug info for the functions in one module, and the functions that it names. in there,
     # each goes by its place in that list.
     pub fn metadata(functions: List[Int]) -> (String, List[Int]):
+        if self.debug_info:
+            return self.debug_metadata(functions)
         text := bytes.buffer()
         text.write_string_utf8("!llvm.dbg.cu = !{{!{UNIT}}}\n!llvm.module.flags = !{{!{UNIT + 1}, !{UNIT + 2}}}\n")
         text.write_string_utf8("!{UNIT} = distinct !DICompileUnit(language: DW_LANG_C, file: !DIFile(filename: \"pith\", directory: \"\"), emissionKind: LineTablesOnly)\n")
@@ -196,10 +262,87 @@ impl Sources:
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
         return (text.string(), named)
 
+    # full DWARF debug info for one module when `-g` / `PITH_DEBUG_INFO=1` is enabled.
+    fn debug_metadata(functions: List[Int]) -> (String, List[Int]):
+        first := SCOPES + self.functions.len()
+        mut mine: List[Bool] := []
+        for _ in self.functions:
+            mine.push(false)
+        for function in functions:
+            mine[function] = true
+        mut is_here: List[Bool] := []
+        scopes := mine.copy()
+        for place in self.places.all:
+            here := if place.caller == 0: mine[place.function] else: is_here[place.caller - first]
+            is_here.push(here)
+            if here:
+                scopes[place.function] = true
+        mut cu_file := 0
+        for function in functions:
+            if self.functions[function].file > 0:
+                cu_file = self.functions[function].file
+                break
+        mut used_file_set: Set[Int] := {}
+        used_file_set.add(cu_file)
+        mut named: List[Int] := []
+        for function, number in self.functions:
+            if scopes[number]:
+                named.push(number)
+                used_file_set.add(function.file)
+        mut used_files: List[Int] := []
+        for file_id in used_file_set:
+            used_files.push(file_id)
+        used_files = used_files.sort()
+        mut used_array_set: Set[Int] := {}
+        for variable in self.variables:
+            if mine[variable.function]:
+                if let DebugType.Array(size) = variable.kind:
+                    if size > 0:
+                        used_array_set.add(size)
+        mut used_arrays: List[Int] := []
+        for size in used_array_set:
+            used_arrays.push(size)
+        used_arrays = used_arrays.sort()
+        text := bytes.buffer()
+        text.write_string_utf8("!llvm.dbg.cu = !{{!{UNIT}}}\n!llvm.module.flags = !{{!{UNIT + 1}, !{UNIT + 2}}}\n")
+        text.write_string_utf8("!{UNIT} = distinct !DICompileUnit(language: DW_LANG_C, file: !{self.file_node(cu_file)}, producer: \"pith\", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)\n")
+        text.write_string_utf8("!{UNIT + 1} = !{{i32 2, !\"Debug Info Version\", i32 3}}\n!{UNIT + 2} = !{{i32 7, !\"Dwarf Version\", i32 4}}\n")
+        text.write_string_utf8("!{UNIT + 3} = !DISubroutineType(types: !{{}})\n")
+        text.write_string_utf8("!{DEBUG_TYPE_INT} = !DIBasicType(name: \"Int\", size: 64, encoding: DW_ATE_signed)\n")
+        text.write_string_utf8("!{DEBUG_TYPE_FLOAT} = !DIBasicType(name: \"Float\", size: 64, encoding: DW_ATE_float)\n")
+        text.write_string_utf8("!{DEBUG_TYPE_PTR} = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)\n")
+        text.write_string_utf8("!{DEBUG_TYPE_U8} = !DIBasicType(name: \"UInt8\", size: 8, encoding: DW_ATE_unsigned_char)\n")
+        for size in used_arrays:
+            text.write_string_utf8("!{self.array_type_node(size)} = !DICompositeType(tag: DW_TAG_array_type, baseType: !{DEBUG_TYPE_U8}, size: {size * 8}, elements: !{{!DISubrange(count: {size})}})\n")
+        for file_id in used_files:
+            raw := if file_id > 0 and file_id <= self.files.len(): self.files[file_id - 1] else: "pith"
+            norm := normalize_debug_path(raw)
+            text.write_string_utf8("!{self.file_node(file_id)} = !DIFile(filename: \"{escape_ir_string(norm)}\", directory: \"\")\n")
+        for number in named:
+            function := self.functions[number]
+            file_md := self.file_node(function.file)
+            linkage := if function.symbol != "": function.symbol else: function.name
+            display := if function.name != "": function.name elif linkage != "": linkage else: "pith_fn_{number}"
+            link_part := if linkage != "": ", linkageName: \"{escape_ir_string(linkage)}\"" else: ""
+            text.write_string_utf8("!{self.scope(number)} = distinct !DISubprogram(name: \"{escape_ir_string(display)}\"{link_part}, scope: !{file_md}, file: !{file_md}, line: {function.line}, type: !{UNIT + 3}, scopeLine: {function.line}, spFlags: DISPFlagDefinition, unit: !{UNIT})\n")
+        for variable, idx in self.variables:
+            if mine[variable.function]:
+                file_md := self.file_node(self.functions[variable.function].file)
+                arg_part := if variable.arg > 0: ", arg: {variable.arg}" else: ""
+                type_md := self.type_node(variable.kind)
+                text.write_string_utf8("!{DEBUG_VARS + idx} = !DILocalVariable(name: \"{escape_ir_string(variable.name)}\"{arg_part}, scope: !{self.scope(variable.function)}, file: !{file_md}, line: {variable.line}, type: !{type_md})\n")
+        for place, number in self.places.all:
+            if is_here[number]:
+                inlined := if place.caller == 0: "" else: ", inlinedAt: !{place.caller}"
+                text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
+        return (text.string(), named)
+
     # the assembly of a module, with trace tables in place of debug info. the tables name every
     # function of the module, and the linker keeps what they name: so the library has none, and
     # a program gets only the functions it calls. `named` is from `metadata`.
     pub fn tables(assembly: String, module: Int, modules: Int, named: List[Int]) -> String:
+        if self.debug_info:
+            return self.debug_tables(assembly, module, modules, named)
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
         begins := "{format.label}func_begin"
@@ -237,9 +380,76 @@ impl Sources:
             tables.write(out, module, modules)
         return out.string()
 
+    # keep all DWARF sections, `.cfi_*`, `.file N` and `.loc` directives intact while still
+    # emitting Pith runtime backtrace tables resolved from assembly labels and `.file`/`.loc`.
+    fn debug_tables(assembly: String, module: Int, modules: Int, named: List[Int]) -> String:
+        out := bytes.buffer_with_capacity(assembly.len())
+        format := format_of(assembly)
+        begins := "{format.label}func_begin"
+        ends := "{format.label}func_end"
+        tables := Tables(sources: self, format: format, own: named)
+        mut symbol_to_func: Map[String, Int] := {}
+        mut file_functions: Map[Int, List[Int]] := {}
+        for func_idx in named:
+            sf := self.functions[func_idx]
+            if sf.symbol != "":
+                symbol_to_func[sf.symbol] = func_idx
+            if sf.file > 0:
+                file_functions.get_or_insert(sf.file, []).push(func_idx)
+        mut path_to_file: Map[String, Int] := {}
+        for raw, idx in self.files:
+            path_to_file[normalize_debug_path(raw)] = idx + 1
+        mut asm_files: Map[Int, Int] := {}
+        mut pending_func: Int? := none
+        mut pending_loc_file := 0
+        mut pending_loc_line := 0
+        mut pending_comment: String? := none
+        mut has_pending_loc := false
+        mut is_debug := false
+        for line in lines_of(assembly):
+            code := line.trim()
+            if code.starts_with("."):
+                if code.starts_with(".section"):
+                    is_debug = code.contains(".debug_") or code.contains("__DWARF,")
+                elif code == ".text" or code == ".data" or code == ".bss":
+                    is_debug = false
+            if not is_debug:
+                if is_numbered_file(code):
+                    if let parsed = parse_asm_file(code):
+                        if let fid = path_to_file.get(parsed.1):
+                            asm_files[parsed.0] = fid
+                elif is_location(code):
+                    if let loc = parse_asm_loc(code):
+                        pending_loc_file = asm_files.get(loc.0).unwrap_or(0)
+                        pending_loc_line = loc.1
+                        pending_comment = comment_in(code)
+                        has_pending_loc = true
+                elif code.starts_with(begins) and code.ends_with(":"):
+                    tables.begin_with(code.substring(begins.len(), code.len() - 1), pending_func)
+                    has_pending_loc = false
+                    pending_comment = none
+                elif code.starts_with(ends):
+                    tables.end()
+                    pending_func = none
+                elif stops(code):
+                    if has_pending_loc:
+                        if let label = tables.mark_debug(pending_loc_file, pending_loc_line, pending_comment.unwrap_or(""), path_to_file, file_functions):
+                            out.write_line_utf8("{label}:")
+                        has_pending_loc = false
+                        pending_comment = none
+                elif let sym = func_label_in(code, format):
+                    pending_func = symbol_to_func.get(sym)
+            out.write_line_utf8(line)
+        if not self.is_library:
+            tables.write(out, module, modules)
+        return out.string()
+
     # all that `tables` uses besides the assembly.
     pub fn facts(module: Int, modules: Int, named: List[Int]) -> String:
         functions := named.map(fn(number: Int) => self.functions[number])
+        if self.debug_info:
+            lines := functions.map(fn(function: SourceFunction) => "{function.name}\n{function.symbol}\n{function.file} {function.line}\n")
+            return "debug\n{module} {module + 1 < modules} {self.is_library} {self.files.len()}\n{self.files.join("\n")}\n{lines.join("")}"
         lines := functions.map(fn(function: SourceFunction) => "{function.name}\n{function.file} {function.line}\n")
         return "{module} {module + 1 < modules} {self.is_library} {self.files.len()}\n{self.files.join("\n")}\n{lines.join("")}"
 
@@ -291,6 +501,145 @@ fn place_in(text: String) -> Place?:
         if let function = number(parts.0):
             if let line = number(leading_digits(parts.1)):
                 return Place(function, line, 0)
+    return none
+
+fn all_digits(text: String) -> Bool:
+    if text.is_empty():
+        return false
+    for i in 0..text.len():
+        if not is_digit(byte_at(text, i)):
+            return false
+    return true
+
+fn normalize_debug_path(path: String) -> String:
+    return if path == "": "pith" else: paths.clean(path)
+
+# escape a string for an LLVM IR metadata string literal.
+fn escape_ir_string(text: String) -> String:
+    data := bytes.from_string_utf8(text)
+    out := bytes.buffer_with_capacity(data.len())
+    for i in 0..data.len():
+        b := data[i]
+        if b >= 32 and b <= 126 and b != 34 and b != 92:
+            out.write_byte(b)
+        else:
+            out.write_byte(92)
+            out.write_byte(byte_at("0123456789ABCDEF", b / 16))
+            out.write_byte(byte_at("0123456789ABCDEF", b % 16))
+    return out.string()
+
+# extract double-quoted strings from an assembly directive ahead of any comment.
+fn quoted_strings_in(text: String) -> List[String]:
+    data := bytes.from_string_utf8(text)
+    mut found: List[String] := []
+    mut i := 0
+    while i < data.len():
+        b := data[i]
+        if b == 35 or b == 59 or (b == 47 and i + 1 < data.len() and data[i + 1] == 47):
+            break
+        if b != 34:
+            i += 1
+            continue
+        i += 1
+        buf := bytes.buffer()
+        while i < data.len() and data[i] != 34:
+            if data[i] == 92 and i + 1 < data.len():
+                i += 1
+            buf.write_byte(data[i])
+            i += 1
+        if i < data.len() and data[i] == 34:
+            found.push(buf.string())
+            i += 1
+    return found
+
+# parse `.file N "path"` or `.file N "dir" "name"` into `(N, normalized_path)`.
+fn parse_asm_file(code: String) -> (Int, String)?:
+    rest := code.substring(5, code.len()).trim()
+    digits := leading_digits(rest)
+    if digits == "":
+        return none
+    file_num := number(digits).unwrap_or(-1)
+    if file_num < 0:
+        return none
+    parts := quoted_strings_in(rest.substring(digits.len(), rest.len()))
+    if parts.is_empty():
+        return none
+    if parts.len() == 1:
+        return (file_num, normalize_debug_path(parts[0]))
+    dir := parts[0]
+    name := parts[1]
+    joined := if dir == "" or dir == ".": name elif dir.ends_with("/"): "{dir}{name}" else: "{dir}/{name}"
+    return (file_num, normalize_debug_path(joined))
+
+# parse `.loc F L ...` into `(F, L)`.
+fn parse_asm_loc(code: String) -> (Int, Int)?:
+    mut rest := code.substring(4, code.len()).trim()
+    for sign in ["#", "//", ";"]:
+        if let parts = rest.split_once(sign):
+            rest = parts.0
+    tokens := rest.replace("\t", " ").split(" ")
+    if tokens.len() < 2:
+        return none
+    if let fnum = number(tokens[0]):
+        if let lnum = number(tokens[1]):
+            return (fnum, lnum)
+    return none
+
+# parse a function symbol label (`main:`, `p.foo:`, `"p.Foo.bar":`, `_main:`), skipping local
+# labels and comments, and stripping the platform global prefix.
+fn func_label_in(code: String, format: Format) -> String?:
+    if code.is_empty():
+        return none
+    first := byte_at(code, 0)
+    if first == 46 or first == 35 or first == 59 or first == 47:
+        return none
+    mut name := ""
+    mut after := 0
+    if first == 34:
+        rest := code.substring(1, code.len())
+        q := rest.index_of("\"")
+        if q <= 0 or q + 2 > code.len() or byte_at(code, q + 2) != 58:
+            return none
+        name = rest.substring(0, q)
+        after = q + 3
+    else:
+        if format.label != "" and code.starts_with(format.label):
+            return none
+        colon := code.index_of(":")
+        if colon <= 0:
+            return none
+        head := code.substring(0, colon)
+        if head.contains(" ") or head.contains("\t"):
+            return none
+        name = head
+        after = colon + 1
+    tail := code.substring(after, code.len()).trim()
+    if tail != "" and not (tail.starts_with("#") or tail.starts_with(";") or tail.starts_with("//")):
+        return none
+    if format.global_prefix != "":
+        if let stripped = name.strip_prefix(format.global_prefix):
+            name = stripped
+    return name
+
+# parse one segment of a debug `.loc` comment such as `sub/leaf.pith:11` or `app.pith:20:0`.
+fn debug_comment_place(part: String) -> (String, Int)?:
+    mut s := part.trim()
+    while s.ends_with("]") or s.ends_with(" "):
+        s = s.substring(0, s.len() - 1)
+    c1 := s.last_index_of(":")
+    if c1 <= 0:
+        return none
+    tail1 := s.substring(c1 + 1, s.len())
+    if not all_digits(tail1):
+        return none
+    prefix1 := s.substring(0, c1)
+    c2 := prefix1.last_index_of(":")
+    if c2 > 0 and all_digits(prefix1.substring(c2 + 1, prefix1.len())):
+        if let lnum = number(prefix1.substring(c2 + 1, prefix1.len())):
+            return (normalize_debug_path(prefix1.substring(0, c2)), lnum)
+        return none
+    if let lnum = number(tail1):
+        return (normalize_debug_path(prefix1), lnum)
     return none
 
 # one function's code.
@@ -347,8 +696,11 @@ struct Tables:
 
 impl Tables:
     fn begin(label: String):
+        self.begin_with(label, none)
+
+    fn begin_with(label: String, source: Int?):
         start := self.lines.len()
-        symbol := Symbol(label: label, first_line: start, end_line: start)
+        symbol := Symbol(label: label, source: source, first_line: start, end_line: start)
         self.symbols.push(symbol)
         self.current = symbol
 
@@ -356,6 +708,58 @@ impl Tables:
         if let symbol = self.current:
             symbol.end_line = self.lines.len()
         self.current = none
+
+    fn resolve_inlined_func(file_id: Int, line: Int, file_functions: Map[Int, List[Int]], fallback: Int) -> Int:
+        candidates := file_functions.get(file_id).unwrap_or([])
+        mut best := -1
+        mut best_line := -1
+        for func_idx in candidates:
+            sf := self.sources.functions[func_idx]
+            if sf.line > 0 and (line == 0 or sf.line <= line):
+                if sf.line > best_line or (sf.line == best_line and sf.name != "" and best >= 0 and self.sources.functions[best].name == ""):
+                    best = func_idx
+                    best_line = sf.line
+        return if best >= 0: best else: fallback
+
+    # record a debug-mode location for the current function, using the assembly `.loc`
+    # file/line and any `@[` inline chain in its comment.
+    fn mark_debug(loc_file: Int, loc_line: Int, comment: String, path_to_file: Map[String, Int], file_functions: Map[Int, List[Int]]) -> String?:
+        if let symbol = self.current:
+            mut current_func := symbol.source.unwrap_or(-1)
+            if current_func < 0 and loc_file > 0:
+                current_func = self.resolve_inlined_func(loc_file, loc_line, file_functions, -1)
+                if current_func >= 0:
+                    symbol.source = current_func
+            if current_func < 0:
+                return none
+            mut chain: List[Place] := []
+            if comment.contains("@["):
+                mut raw_parts: List[(Int, Int)] := []
+                mut ok := true
+                for part in comment.split_exact("@["):
+                    if let parsed = debug_comment_place(part):
+                        fid := path_to_file.get(parsed.0).unwrap_or(0)
+                        raw_parts.push((fid, parsed.1))
+                    else:
+                        ok = false
+                        break
+                if ok and not raw_parts.is_empty():
+                    raw_parts.reverse()
+                    for pair, i in raw_parts:
+                        func_idx := if i == 0: current_func else: self.resolve_inlined_func(pair.0, pair.1, file_functions, current_func)
+                        chain.push(Place(func_idx, pair.1, 0))
+            if chain.is_empty():
+                own_file := self.sources.functions[current_func].file
+                target_func := if loc_file > 0 and loc_file != own_file: self.resolve_inlined_func(loc_file, loc_line, file_functions, current_func) else: current_func
+                chain.push(Place(target_func, loc_line, 0))
+            mut number := 0
+            for place in chain:
+                number = self.places.index(place.function, place.line, number) + 1
+            if self.lines.len() > symbol.first_line and self.lines.last() == PLACE + number:
+                return none
+            self.lines.push(PLACE + number)
+            return "{self.format.label}pith_at{self.lines.len() - 1}"
+        return none
 
     # record that the code from here on is at the place a comment describes, and
     # return the label to put there. none when it still is, or when there is no
@@ -539,3 +943,95 @@ test "stops recognizes call and trap mnemonics and skips other instructions":
         assert(stops(yes))
     for no in ["", "movq\t%rax, %rbx", "cmpq\t$0, %rax", "b.eq\t.L1", "br\tx8", "ubfx\tx0, x1, #0, #8"]:
         assert(not stops(no))
+
+test "with_own_numbers normalizes #dbg_declare and debug metadata IDs":
+    text := fn(var_id: Int, loc_id: Int, scope_id: Int, type_id: Int) => "    #dbg_declare(ptr %\"x.a\", !{var_id}, !DIExpression(), !{loc_id})\n!{var_id} = !DILocalVariable(name: \"a\", arg: 1, scope: !{scope_id}, file: !{DEBUG_FILES + 1}, line: 3, type: !{type_id})"
+    a := with_own_numbers(text(600000000, 1020, 1004, 500000000))
+    b := with_own_numbers(text(600000999, 9999, 2004, 500000000))
+    assert_eq(a, b)
+    assert(a.contains("#dbg_declare(ptr %\"x.a\", !#0, !DIExpression(), !#1)"))
+    assert(a.contains("!#0 = !DILocalVariable(name: \"a\", arg: 1, scope: !#2, file: !#3, line: 3, type: !#4)"))
+
+test "debug metadata emits FullDebug CU, real DIFile, DISubprogram, types and DILocalVariable":
+    sources := new_sources()
+    sources.debug_info = true
+    sources.files.push("demo/./math.pith")
+    sources.functions.push(SourceFunction(name: "add_nums", file: 1, line: 3, symbol: "p.add_nums"))
+    _v1 := sources.add_variable(0, "a", 1, 3, DebugType.Int)
+    _v2 := sources.add_variable(0, "rate", 0, 4, DebugType.Float)
+    _v3 := sources.add_variable(0, "buf", 0, 5, DebugType.Array(16))
+    _p := sources.place(0, 4, 0)
+    (meta, named) := sources.metadata([0])
+    assert_eq(named, [0])
+    assert(meta.contains("producer: \"pith\", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug"))
+    assert(meta.contains("!DIFile(filename: \"demo/math.pith\", directory: \"\")"))
+    assert(meta.contains("distinct !DISubprogram(name: \"add_nums\", linkageName: \"p.add_nums\", scope: !{DEBUG_FILES + 1}, file: !{DEBUG_FILES + 1}, line: 3, type: !{UNIT + 3}, scopeLine: 3, spFlags: DISPFlagDefinition, unit: !{UNIT})"))
+    assert(meta.contains("!DIBasicType(name: \"Int\", size: 64, encoding: DW_ATE_signed)"))
+    assert(meta.contains("!DIBasicType(name: \"Float\", size: 64, encoding: DW_ATE_float)"))
+    assert(meta.contains("!DICompositeType(tag: DW_TAG_array_type, baseType: !{DEBUG_TYPE_U8}, size: 128, elements: !{{!DISubrange(count: 16)}})"))
+    assert(meta.contains("!DILocalVariable(name: \"a\", arg: 1, scope: !{SCOPES}, file: !{DEBUG_FILES + 1}, line: 3, type: !{DEBUG_TYPE_INT})"))
+    assert(meta.contains("!DILocalVariable(name: \"rate\", scope: !{SCOPES}, file: !{DEBUG_FILES + 1}, line: 4, type: !{DEBUG_TYPE_FLOAT})"))
+    assert(meta.contains("!DILocalVariable(name: \"buf\", scope: !{SCOPES}, file: !{DEBUG_FILES + 1}, line: 5, type: !{DEBUG_ARRAYS})"))
+
+test "debug tables preserve DWARF sections and build runtime backtrace tables on ELF and Mach-O":
+    sources := new_sources()
+    sources.debug_info = true
+    sources.files.push("app.pith")
+    sources.files.push("sub/leaf.pith")
+    sources.functions.push(SourceFunction(name: "leaf", file: 2, line: 10, symbol: "p.leaf$1"))
+    sources.functions.push(SourceFunction(name: "main", file: 1, line: 20, symbol: "main"))
+    elf_asm := [
+        "\t.file\t\"module_0.ll\"",
+        "\t.text",
+        "main:                                   # @main",
+        ".Lfunc_begin0:",
+        "\t.file\t1 \"app.pith\"",
+        "\t.loc\t1 20 0                          # app.pith:20:0",
+        "\t.cfi_startproc",
+        "\tpushq\t%rbp",
+        "\t.file\t2 \"sub\" \"leaf.pith\"",
+        "\t.loc\t2 11 0 prologue_end             # sub/leaf.pith:11 @[ app.pith:21 ]",
+        "\tcallq\text_fn",
+        "\t.loc\t1 23 0                          # app.pith:23",
+        "\tud2",
+        ".Lfunc_end0:",
+        "\t.cfi_endproc",
+        "\t.section\t.debug_info,\"\",@progbits",
+        "\t.long\t42",
+        "\t.section\t.debug_line,\"\",@progbits",
+        ".Lline_table_start0:"
+    ].join("\n")
+    out := sources.tables(elf_asm, 0, 1, [0, 1])
+    assert(out.contains("\t.section\t.debug_info,\"\",@progbits"))
+    assert(out.contains("\t.section\t.debug_line,\"\",@progbits"))
+    assert(out.contains("\t.cfi_startproc"))
+    assert(out.contains("\t.file\t2 \"sub\" \"leaf.pith\""))
+    assert(out.contains("\t.loc\t2 11 0 prologue_end"))
+    assert(out.contains(".Lpith_at0:\n\tcallq\text_fn"))
+    assert(out.contains(".Lpith_at1:\n\tud2"))
+    assert_eq(words_at(out, ".Lpith_lines").join(" "), ".Lpith_at0-.Lfunc_begin0,{PLACE + 2} .Lpith_at1-.Lfunc_begin0,{PLACE + 3}")
+    # place 1: main at app.pith:21 (caller 0), place 2: leaf at sub/leaf.pith:11 (caller 1), place 3: main at app.pith:23 (caller 0)
+    places := words_at(out, ".Lpith_places")
+    assert_eq(places.len(), 3)
+    assert_eq(places[0], "0,4,{pack_location(1, 21)},0")
+    assert_eq(places[1], "4,4,{pack_location(2, 11)},1")
+    assert_eq(places[2], "0,4,{pack_location(1, 23)},0")
+
+    mac_asm := [
+        "\t.build_version macos, 13, 0",
+        "\t.section\t__TEXT,__text,regular,pure_instructions",
+        "\"_p.leaf$1\":                            ; @\"p.leaf$1\"",
+        "Lfunc_begin0:",
+        "\t.file\t1 \"sub\" \"leaf.pith\"",
+        "\t.loc\t1 12 0                          ; sub/leaf.pith:12",
+        "\tbl\t_ext_fn",
+        "Lfunc_end0:",
+        "\t.section\t__DWARF,__debug_info,regular,debug",
+        "\t.long\t99",
+        ".subsections_via_symbols"
+    ].join("\n")
+    mac_out := sources.tables(mac_asm, 0, 1, [0, 1])
+    assert(mac_out.contains("__DWARF,__debug_info,regular,debug"))
+    assert(mac_out.contains(".subsections_via_symbols"))
+    assert(mac_out.contains("Lpith_at0:\n\tbl\t_ext_fn"))
+    assert_eq(words_at(mac_out, "Lpith_places"), ["0,4,{pack_location(2, 12)},0"])

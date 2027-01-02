@@ -35,6 +35,11 @@ import std.metrics as metrics
 import std.trace as trace
 import std.time as time
 
+extern "pith":
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
+
 # a pooled handle to a mysql database. it holds its pool, which
 # synchronizes itself, so one Db is safe to share across tasks; a copy of a Db
 # is another count on the same pool, not a second pool.
@@ -78,13 +83,29 @@ struct Pin:
         mut conn: mysql.Conn?
         mut broken: Bool
         mut finished: Bool
+        mut cleanup_token: Int
     pool: mysql.Pool
 
 # pin a fresh connection from `pool`. the caller then runs BEGIN or PREPARE on
-# the pinned connection.
+# the pinned connection. when running inside an isolated call or child task,
+# register a frame cleanup hook so a runtime trap abandons the connection and
+# returns its pool slot immediately instead of leaking the pool cap.
 fn pin_connection(pool: mysql.Pool) -> Pin!:
     conn := pool.acquire()!
-    return Pin(conn: conn, broken: false, finished: false, pool: pool)
+    pin := Pin(conn: conn, broken: false, finished: false, cleanup_token: 0, pool: pool)
+    register_pin_cleanup(pin)
+    return pin
+
+fn register_pin_cleanup(pin: Pin):
+    if unsafe pith_is_isolated() == 0:
+        return
+    weak wp := pin
+    cleanup := fn():
+        if let p = wp:
+            p.abandon_on_trap()
+    token := unsafe pith_isolate_push_cleanup(cleanup)
+    if token != 0:
+        pin.set_cleanup_token(token)
 
 impl Pin:
     # take the pinned connection out for one statement, failing with `ended`
@@ -155,15 +176,46 @@ impl Pin:
         locked self.mu:
             self.broken = true
 
+    # record the isolation cleanup token for this pin, or pop it immediately if
+    # the pin already finished.
+    fn set_cleanup_token(token: Int):
+        mut pop_now := false
+        locked self.mu:
+            if self.finished:
+                pop_now = true
+            else:
+                self.cleanup_token = token
+        if pop_now:
+            unsafe pith_isolate_pop_cleanup(token)
+
+    # called by the isolation frame when an enclosing handler traps before
+    # commit, rollback, or close runs. closes the socket and returns the pool
+    # slot without network i/o.
+    fn abandon_on_trap():
+        mut conn: mysql.Conn? := none
+        locked self.mu:
+            self.cleanup_token = 0
+            if not self.finished:
+                self.finished = true
+                conn = self.conn
+                self.conn = none
+        if conn != none:
+            self.pool.abandon(conn.value())
+
     # end the pin and hand back its connection, or none if it had already
     # ended. only the first call gets the connection.
     fn finish() -> mysql.Conn?:
         mut conn: mysql.Conn? := none
+        mut token := 0
         locked self.mu:
             if not self.finished:
                 self.finished = true
                 conn = self.conn
                 self.conn = none
+            token = self.cleanup_token
+            self.cleanup_token = 0
+        if token != 0:
+            unsafe pith_isolate_pop_cleanup(token)
         return conn
 
     # end the pin and return its connection to the pool for reuse.
@@ -175,17 +227,27 @@ impl Pin:
     # end the pin while holding the checked-out connection and return it to the
     # pool directly, without re-exposing it through `self.conn`.
     fn finish_release(conn: mysql.Conn):
+        mut token := 0
         locked self.mu:
             self.finished = true
             self.conn = none
+            token = self.cleanup_token
+            self.cleanup_token = 0
+        if token != 0:
+            unsafe pith_isolate_pop_cleanup(token)
         self.pool.release(conn)
 
     # end the pin while holding the checked-out connection and discard it
     # directly, without re-exposing it through `self.conn`.
     fn finish_discard(conn: mysql.Conn):
+        mut token := 0
         locked self.mu:
             self.finished = true
             self.conn = none
+            token = self.cleanup_token
+            self.cleanup_token = 0
+        if token != 0:
+            unsafe pith_isolate_pop_cleanup(token)
         self.pool.discard(conn)
 
     # end the pin and close its connection instead of reusing it, for when it
@@ -503,7 +565,7 @@ fn record(op: String, failed: Bool, elapsed_ms: Int):
 
 test "Pin.take rejects broken and finished pins":
     pool := mysql.pool("127.0.0.1", 3306, "u", "p", "d", 1)
-    pin := Pin(conn: none, broken: false, finished: false, pool: pool)
+    pin := Pin(conn: none, broken: false, finished: false, cleanup_token: 0, pool: pool)
     pin.mark_broken()
     r1 := pin.take(TX_ENDED)
     assert(r1.is_err)
@@ -513,6 +575,47 @@ test "Pin.take rejects broken and finished pins":
     r2 := pin.take(TX_ENDED)
     assert(r2.is_err)
     assert_eq(r2.err, TX_ENDED)
+    pool.close()
+
+test "Pin cleanup hook abandons on trap and pops on normal finish":
+    pool := mysql.pool("127.0.0.1", 3306, "u", "p", "d", 1)
+    unisolated := Pin(conn: none, broken: false, finished: false, cleanup_token: 0, pool: pool)
+    register_pin_cleanup(unisolated)
+    mut unisolated_tok := -1
+    locked unisolated.mu:
+        unisolated_tok = unisolated.cleanup_token
+    assert_eq(unisolated_tok, 0)
+
+    trapped_pin := Pin(conn: none, broken: false, finished: false, cleanup_token: 0, pool: pool)
+    normal_pin := Pin(conn: none, broken: false, finished: false, cleanup_token: 0, pool: pool)
+    mut zero := 0
+    err := isolate_call(fn():
+        register_pin_cleanup(trapped_pin)
+        register_pin_cleanup(normal_pin)
+        normal_pin.finish()
+        x := 1 / zero
+        assert(x == 0)
+    )
+    assert(err.contains("division by zero"))
+    assert(trapped_pin.is_finished())
+    assert(normal_pin.is_finished())
+    mut trapped_tok := -1
+    locked trapped_pin.mu:
+        trapped_tok = trapped_pin.cleanup_token
+    assert_eq(trapped_tok, 0)
+
+    outer_pin := Pin(conn: none, broken: false, finished: false, cleanup_token: 0, pool: pool)
+    outer_err := isolate_call(fn():
+        inner_err := isolate_call(fn():
+            register_pin_cleanup(outer_pin)
+        )
+        assert_eq(inner_err, "")
+        assert(not outer_pin.is_finished())
+        x := 1 / zero
+        assert(x == 0)
+    )
+    assert(outer_err.contains("division by zero"))
+    assert(outer_pin.is_finished())
     pool.close()
 
 test "open redacts credentials on driver mismatch":

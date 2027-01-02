@@ -322,23 +322,54 @@ pub fn file_size(path: String) -> Int:
 pub fn file_modified(path: String) -> Int:
     return fd.path_info(path, fd.MODIFIED)
 
+# return a path's modification time in nanoseconds since 1970, preserving the OS error.
+pub fn file_modified_checked(path: String) -> Int!:
+    st := fd.path_stat(path, true)!
+    return st.modified_nanos
+
+# remove a file, returning 0 on success or the OS error code.
+pub fn remove_file_errno(path: String) -> Int:
+    if c.has_nul(path):
+        return fd.EINVAL
+    return if (unsafe unlink(path)) == 0: 0 else: c.errno()
+
 # the builtin `remove_file`.
 pub fn remove_file(path: String) -> Bool:
-    return not c.has_nul(path) and (unsafe unlink(path)) == 0
+    return remove_file_errno(path) == 0
+
+# rename a file or directory, returning 0 on success or the OS error code.
+pub fn rename_file_errno(path: String, new_path: String) -> Int:
+    if c.has_nul(path) or c.has_nul(new_path):
+        return fd.EINVAL
+    return if (unsafe rename(path, new_path)) == 0: 0 else: c.errno()
 
 # the builtin `rename_file`, which replaces a file at the new path.
 pub fn rename_file(path: String, new_path: String) -> Bool:
-    return not c.has_nul(path) and not c.has_nul(new_path) and (unsafe rename(path, new_path)) == 0
+    return rename_file_errno(path, new_path) == 0
+
+# create a directory and any missing parent directories, returning 0 on success or the OS error code.
+pub fn mkdir_errno(path: String) -> Int:
+    if path == "":
+        return 0
+    mut code := fd.create_directory(path, fd.ANYONE_ENTERS)
+    if code == 0:
+        return 0
+    if code == ENOENT:
+        around := paths.dir(path)
+        if around != path:
+            parent_code := mkdir_errno(around)
+            if parent_code != 0:
+                return parent_code
+            code = fd.create_directory(path, fd.ANYONE_ENTERS)
+            if code == 0:
+                return 0
+    if dir_exists(path):
+        return 0
+    return code
 
 # the builtin `mkdir`: create a directory, with the ones around it that aren't there.
 pub fn mkdir(path: String) -> Bool:
-    if path == "":
-        return true
-    mut code := fd.create_directory(path, fd.ANYONE_ENTERS)
-    around := paths.dir(path)
-    if code == ENOENT and around != path and mkdir(around):
-        code = fd.create_directory(path, fd.ANYONE_ENTERS)
-    return code == 0 or dir_exists(path)
+    return mkdir_errno(path) == 0
 
 # create a directory for the content of another one, with the ones around it that aren't
 # there. it gets the permissions of that one, without what the umask takes away. its owner
@@ -347,8 +378,10 @@ pub fn create_directory_with(path: String, permissions: Int) -> Bool!:
     around := paths.dir(path)
     if dir_exists(path):
         return false
-    if around != path and not mkdir(around):
-        fail "cannot create {around}"
+    if around != path:
+        around_code := mkdir_errno(around)
+        if around_code != 0:
+            fail "cannot create {around}: {fd.error_text(around_code)}"
     code := fd.create_directory(path, bit_or(permissions, fd.OWNER_ENTERS))
     if code != 0 and not dir_exists(path):
         fail fd.error_text(code)
@@ -366,9 +399,15 @@ pub fn finish_directories(made: List[(String, Int)]) -> Bool!:
             fail "could not set the permissions of {directory.0}: {fd.error_text(code)}"
     return true
 
+# remove an empty directory, returning 0 on success or the OS error code.
+pub fn remove_directory_errno(path: String) -> Int:
+    if c.has_nul(path):
+        return fd.EINVAL
+    return if (unsafe rmdir(path)) == 0: 0 else: c.errno()
+
 # remove a directory with nothing in it.
 pub fn remove_directory(path: String) -> Bool:
-    return not c.has_nul(path) and (unsafe rmdir(path)) == 0
+    return remove_directory_errno(path) == 0
 
 # the path without links, `.` and `..` that a path leads to.
 pub fn real_path(path: String) -> String!:

@@ -19,6 +19,8 @@ pub struct CompileOptions {
     pub sanitize_hooks: Option<(&'static str, &'static str)>,
     /// Run post-lowering small-function inlining (`PITH_INLINE`, default `true`).
     pub inline_small_fns: bool,
+    /// Emit DWARF debug info in the LLVM backend (`PITH_DEBUG_INFO=1`, default `false`).
+    pub debug_info: bool,
     /// How many cores the compiler can use. The object is the same for any number.
     pub cores: usize,
 }
@@ -33,12 +35,14 @@ impl CompileOptions {
         let sanitize_hooks = sanitize_hook_names(std::env::var("PITH_SANITIZE").ok().as_deref())
             .map_err(CompileError::ModuleError)?;
         let inline_small_fns = std::env::var("PITH_INLINE").map_or(true, |v| v != "0");
+        let debug_info = debug_info_from_env(std::env::var("PITH_DEBUG_INFO").ok().as_deref());
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Self {
             green_preempt,
             quarantine,
             sanitize_hooks,
             inline_small_fns,
+            debug_info,
             cores,
         })
     }
@@ -68,6 +72,15 @@ fn preempt_from_env(value: Option<&str>) -> bool {
     !matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0") | Some("off") | Some("false") | Some("no") | Some("n")
+    )
+}
+
+/// Whether this build should emit DWARF debug information in the LLVM backend.
+/// Off by default; enabled by `-g` / `--debug` or `PITH_DEBUG_INFO=1`.
+fn debug_info_from_env(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
     )
 }
 
@@ -155,5 +168,15 @@ mod tests {
         assert_eq!(parse("baseline").unwrap(), TargetCpu::Baseline);
         assert_eq!(parse("native").unwrap(), TargetCpu::Native);
         assert!(parse("haswell").is_err());
+    }
+
+    #[test]
+    fn debug_info_is_off_by_default_and_parses_truthy_values() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!debug_info_from_env(off), "{off:?} should leave debug info off");
+        }
+        for on in ["1", "on", "true", "yes", " 1 ", "TRUE", "Yes"] {
+            assert!(debug_info_from_env(Some(on)), "{on} should turn debug info on");
+        }
     }
 }

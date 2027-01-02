@@ -10,7 +10,8 @@ garbage collector. The compiler and the standard library are written in
 Pith.
 
 Pith is young. The first commit was in March 2026, the current release is
-v0.2.21, and the language still changes in breaking ways between releases.
+v0.2.21, and the language still changes in breaking ways between releases
+([CHANGELOG.md](CHANGELOG.md), [docs/stability.md](docs/stability.md)).
 It runs on Linux and macOS. If you try it and something breaks, please open
 an issue.
 
@@ -161,8 +162,9 @@ The full list, with issue numbers, is in
 
 - A strong reference cycle with no `weak` edge leaks. An opt-in cycle
   collector exists behind `PITH_CYCLE_GC` and is off by default.
-- There is no debugger support or DWARF debug info. Runtime errors print a
-  stack trace with function names and `file:line` locations.
+- DWARF debug info (`-g`) is emitted by the LLVM backend (`--release -g`)
+  only; Cranelift `-g` keeps symbols without DWARF sections. Runtime errors
+  print a stack trace with function names and `file:line` locations.
 - TLS 1.2 supports ECDHE with AEAD suites only, with no session
   resumption. TLS 1.3 is the full implementation.
 - Gzip compresses with fixed Huffman codes only. The regex engine does not
@@ -178,11 +180,13 @@ curl -fsSL https://pithlang.org/install.sh | sh
 ```
 
 The script installs the toolchain in `~/.pith` and prints the line to add
-to your `PATH`. Set `PITH_HOME` to install somewhere else, or
-`PITH_VERSION` to pin a release such as `v0.2.21`. Prebuilt toolchains
-cover Linux and macOS on x86_64 and arm64. Pith links each program with
-the system C compiler, so you also need `cc`: the Xcode command line tools
-on macOS, or GCC or Clang on Linux.
+to your `PATH`. Set `PITH_HOME` to install somewhere else,
+`PITH_VERSION` to pin a release such as `v0.2.21`, or
+`PITH_VERIFY_ATTESTATION=1` to verify GitHub Artifact Attestations with `gh`
+([SECURITY.md](SECURITY.md#release-artifacts-and-provenance)). Prebuilt
+toolchains cover Linux and macOS on x86_64 and arm64. Pith links each program
+with the system C compiler, so you also need `cc`: the Xcode command line
+tools on macOS, or GCC or Clang on Linux.
 
 ```
 printf 'fn main():\n    print("hello")\n' > hello.pith

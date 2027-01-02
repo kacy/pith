@@ -45,6 +45,9 @@ fn take_tls_if_nonempty(tls: &mut TlsMap) -> Vec<(i64, u8)> {
     if tls.isolation != 0 {
         tls.isolation = 0;
     }
+    if tls.task_isolated {
+        tls.task_isolated = false;
+    }
     if !tls.last_backtrace.is_empty() {
         tls.last_backtrace.clear();
     }
@@ -90,6 +93,9 @@ pub(super) fn teardown_task_block(block: &'static SyncBlock) {
         if tls.is_empty() {
             if tls.isolation != 0 {
                 tls.isolation = 0;
+            }
+            if tls.task_isolated {
+                tls.task_isolated = false;
             }
             if !tls.last_backtrace.is_empty() {
                 tls.last_backtrace.clear();
@@ -157,6 +163,9 @@ pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i
             if tls.isolation != 0 {
                 tls.isolation = 0;
             }
+            if tls.task_isolated {
+                tls.task_isolated = false;
+            }
             if !tls.last_backtrace.is_empty() {
                 tls.last_backtrace.clear();
             }
@@ -174,6 +183,9 @@ pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i
         }
     }
 
+    // SAFETY: this worker still holds exclusive ownership of `block` until
+    // `J_DONE` (or retirement) is published below.
+    let trapped = unsafe { (*block.join_trap.get()).is_some() };
     block.join_result.store(result, AtomicOrdering::Relaxed);
     let mut state = block.join_state.load(AtomicOrdering::Acquire);
     let retired = loop {
@@ -182,7 +194,7 @@ pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i
         }
         if state & J_WAITERS != 0 {
             let mut waiters = lock_join(&block.join);
-            let retired = block.publish_done_under_lock();
+            let retired = block.publish_done_under_lock(trapped);
             if waiters.blocked > 0 {
                 block.joined.notify_all();
             }
@@ -193,7 +205,7 @@ pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i
             }
             break retired;
         }
-        let (next, ret) = SyncBlock::next_finish_state(state, false);
+        let (next, ret) = SyncBlock::next_finish_state(state, false, trapped);
         match block.join_state.compare_exchange_weak(
             state,
             next,
@@ -205,6 +217,13 @@ pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i
         }
     };
     if retired {
+        if trapped {
+            // SAFETY: this task was detached before finishing, so our retire CAS
+            // invalidated all handles and `free_id(id)` has not run yet.
+            if let Some(trap) = unsafe { (*block.join_trap.get()).take() } {
+                crate::failure::log_detached_task_trap(&trap);
+            }
+        }
         free_id(id);
     }
 }

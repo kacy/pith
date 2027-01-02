@@ -6,7 +6,7 @@
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies, take_deferred_names
-from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
+from ast import Node, get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec, truncate_arena, append_relocated_nodes
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, missing_override_directory, module_path_below, name_in_package, package_of, restore_packages, save_packages, swap_packages
 from package_manifest import pm_directory_above, pm_join_path, pm_normalize_path, pm_safe_rel_path
@@ -146,6 +146,102 @@ fn dr_source_exists(path: String) -> Bool:
         return true
     return file_exists(path)
 
+# ---------------------------------------------------------------
+# per-module parsed AST cache (LSP mode)
+# ---------------------------------------------------------------
+#
+# on a closure cache miss the language server still walks every imported
+# module, most of which did not change. caching each module's 0-based AST
+# keyed by (file_path, keeps_tests) and verified against the exact source
+# text avoids re-lexing and re-parsing unchanged imports. CLI builds leave
+# this off so one-shot compilation pays zero overhead.
+
+MAX_PARSED_AST_CACHE_ENTRIES := 512
+
+struct ParsedAstCacheEntry:
+    file_path: String
+    keeps_tests: Bool
+    content: String
+    nodes: List[Node]
+    root_offset: Int
+    imports: List[String]
+    import_pos: List[(Int, Int)]
+    diagnostics: List[Diagnostic]
+
+mut parsed_ast_cache_enabled := false
+mut parsed_ast_cache: Map[String, ParsedAstCacheEntry] := {}
+mut parsed_ast_cache_last_used: Map[String, Int] := {}
+mut parsed_ast_cache_tick := 0
+mut last_ast_cache_hits := 0
+
+fn parsed_ast_cache_key(file_path: String, keep_tests: Bool) -> String:
+    return file_path + (if keep_tests: "\t1" else: "\t0")
+
+# enable or disable the bounded per-module parsed AST cache used by the language server.
+pub fn set_parsed_ast_cache_enabled(on: Bool):
+    parsed_ast_cache_enabled = on
+
+# drop every entry from the per-module parsed AST cache.
+pub fn clear_parsed_ast_cache():
+    parsed_ast_cache.clear()
+    parsed_ast_cache_last_used.clear()
+    parsed_ast_cache_tick = 0
+    last_ast_cache_hits = 0
+
+# how many module parses are currently stored in the per-module parsed AST cache.
+pub fn parsed_ast_cache_size() -> Int:
+    return parsed_ast_cache.len()
+
+# how many imported modules were served from the parsed AST cache during the last walk.
+pub fn last_walk_ast_cache_hits() -> Int:
+    return last_ast_cache_hits
+
+fn extract_relative_nodes(start: Int, end: Int) -> List[Node]:
+    mut out: List[Node] := []
+    mut i := start
+    while i < end:
+        n := get_node(i)
+        mut kids: List[Int] := []
+        for c in n.children:
+            kids.push(c - start)
+        mut type_args := n.type_args
+        if type_args >= 0:
+            type_args = type_args - start
+        out.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe))
+        i += 1
+    return out
+
+fn lookup_parsed_ast(file_path: String, keep_tests: Bool, content: String) -> ParsedAstCacheEntry?:
+    key := parsed_ast_cache_key(file_path, keep_tests)
+    if let entry = parsed_ast_cache.get(key):
+        if entry.content.len() == content.len() and entry.content == content:
+            parsed_ast_cache_tick += 1
+            parsed_ast_cache_last_used.insert(key, parsed_ast_cache_tick)
+            return entry
+    return none
+
+fn evict_oldest_parsed_ast():
+    mut oldest_key := ""
+    mut oldest_tick := 0
+    mut found := false
+    for key, tick in parsed_ast_cache_last_used:
+        if not found or tick < oldest_tick:
+            oldest_key = key
+            oldest_tick = tick
+            found = true
+    if found:
+        parsed_ast_cache.remove(oldest_key)
+        parsed_ast_cache_last_used.remove(oldest_key)
+
+fn store_parsed_ast_entry(entry: ParsedAstCacheEntry):
+    key := parsed_ast_cache_key(entry.file_path, entry.keeps_tests)
+    if not parsed_ast_cache.contains_key(key):
+        while parsed_ast_cache.len() >= MAX_PARSED_AST_CACHE_ENTRIES:
+            evict_oldest_parsed_ast()
+    parsed_ast_cache_tick += 1
+    parsed_ast_cache.insert(key, entry)
+    parsed_ast_cache_last_used.insert(key, parsed_ast_cache_tick)
+
 # where the time of the walk went. the clock is read a few times for each module, which is nothing
 # next to the work on it.
 struct WalkTimings:
@@ -154,6 +250,7 @@ struct WalkTimings:
     read_us: Int = 0
     lex_us: Int = 0
     parse_us: Int = 0
+    ast_hits: Int = 0
     # each file that was read, with the microseconds for all of that
     files: List[(String, Int)] = []
 
@@ -162,7 +259,10 @@ mut import_timings := WalkTimings()
 # the times of the last walk, for a log line.
 pub fn import_timing_line() -> String:
     t := import_timings
-    return "resolve={t.resolve_us}us read={t.read_us}us lex={t.lex_us}us parse={t.parse_us}us"
+    base := "resolve={t.resolve_us}us read={t.read_us}us lex={t.lex_us}us parse={t.parse_us}us"
+    if t.ast_hits > 0:
+        return base + " ast_hits={t.ast_hits}"
+    return base
 
 # one "<file> <n>us" for each file that the last walk read, in that order.
 pub fn import_module_timings() -> List[String]:
@@ -214,6 +314,97 @@ pub fn restore_driver_snapshot(snapshot: DriverSnapshot):
     unfinished_files = []
     runtime_files.clear()
     import_timings = WalkTimings()
+    last_ast_cache_hits = 0
+
+# snapshot of the driver's per-module node ranges for a checked prefix of import_roots.
+pub struct PrefixRanges:
+    ranges: List[FileNodes]
+
+# the stdlib root active during the last walk.
+pub fn walk_stdlib_root() -> String:
+    return walk.stdlib_root
+
+# whether the last walk kept test blocks inside standard library modules.
+pub fn walk_keeps_std_tests() -> Bool:
+    return keeps_std_tests
+
+# the source text read for each imported file during the last walk, keyed by file path.
+pub fn walk_read_texts() -> Map[String, String]:
+    mut out: Map[String, String] := {}
+    for r in walk.read_files:
+        out.insert(r.path, r.text)
+    return out
+
+# the arena end index immediately after the first `count` recorded file ranges, or -1 when unavailable.
+pub fn prefix_node_end(count: Int) -> Int:
+    if count <= 0 or count > walk.ranges.len():
+        return -1
+    return walk.ranges[count - 1].end
+
+# canonical signature of all import edges and respellings originating in `prefix_files`.
+pub fn prefix_import_signature(prefix_files: List[String]) -> String:
+    mut in_prefix: Set[String] := {}
+    for f in prefix_files:
+        in_prefix.add(f)
+    mut edge_parts: List[String] := []
+    for edge in walk.edges:
+        if in_prefix.contains(edge.source):
+            edge_parts.push("E\t" + edge.source + "\t" + edge.path + "\t" + edge.file)
+    mut respell_parts: List[String] := []
+    for key, val in walk.respellings:
+        if let split = key.split_once("\t"):
+            if in_prefix.contains(split.0):
+                respell_parts.push("R\t" + key + "\t" + val)
+    mut all := edge_parts.sort()
+    if respell_parts.len() > 0:
+        all.extend(respell_parts.sort())
+    return all.join("\n")
+
+# copy the first `count` file node ranges from the current walk.
+pub fn take_prefix_ranges(count: Int) -> PrefixRanges:
+    return PrefixRanges(walk.ranges.slice(0, min(max(count, 0), walk.ranges.len())))
+
+# shift recorded file node ranges and module root tables at or after `boundary` by `shift`.
+pub fn shift_driver_suffix(boundary: Int, shift: Int):
+    if shift == 0:
+        return
+    mut new_ranges: List[FileNodes] := []
+    for r in walk.ranges:
+        if r.start >= boundary:
+            new_ranges.push(FileNodes(r.file, r.start + shift, r.end + shift))
+        else:
+            new_ranges.push(r)
+    walk.ranges = new_ranges
+    mut new_paths: Map[Int, String] := {}
+    for root_idx, mod_path in walk.module_paths:
+        new_paths.insert(if root_idx >= boundary: root_idx + shift else: root_idx, mod_path)
+    walk.module_paths = new_paths
+    mut new_files: Map[Int, String] := {}
+    for root_idx, file_path in walk.module_files:
+        new_files.insert(if root_idx >= boundary: root_idx + shift else: root_idx, file_path)
+    walk.module_files = new_files
+
+# replace prefix ranges and module tables below `raw_boundary` with a checked prefix checkpoint
+# and shift suffix entries at or above `raw_boundary` by `shift`.
+pub fn apply_prefix_checkpoint_driver(raw_boundary: Int, saved_ranges: PrefixRanges, checked_roots: List[Int], mod_paths: List[String], mod_files: List[String], shift: Int):
+    mut new_ranges := saved_ranges.ranges.copy()
+    for r in walk.ranges:
+        if r.start >= raw_boundary:
+            new_ranges.push(FileNodes(r.file, r.start + shift, r.end + shift))
+    walk.ranges = new_ranges
+    mut new_paths: Map[Int, String] := {}
+    mut new_files: Map[Int, String] := {}
+    for root_idx, i in checked_roots:
+        new_paths.insert(root_idx, mod_paths[i])
+        new_files.insert(root_idx, mod_files[i])
+    for root_idx, mod_path in walk.module_paths:
+        if root_idx >= raw_boundary:
+            new_paths.insert(root_idx + shift, mod_path)
+    for root_idx, file_path in walk.module_files:
+        if root_idx >= raw_boundary:
+            new_files.insert(root_idx + shift, file_path)
+    walk.module_paths = new_paths
+    walk.module_files = new_files
 
 # whether another walk would find the same: each manifest and lockfile and each file has the text
 # that it had, and each import means the same file. evaluates resolution against the snapshot's
@@ -522,31 +713,109 @@ fn walk_imports(imports: List[String], positions: List[(Int, Int)], source_path:
         content := dr_read_source(file_path) catch:
             walk.errors = [unreadable_source_diagnostic(file_path)]
             return roots
+        read_ended := time.mono_nanos()
         walk.read_files.push(ReadFile(file_path, content))
-        lex_started := time.mono_nanos()
-        tokens := lex_all(if keeps_tests_of(canon_path): content else: without_tests(content))
-        range_start := node_count()
-        parse_started := time.mono_nanos()
-        set_defers_bodies(defers_std_bodies and has_deferrable_bodies(canon_path, file_path))
-        mod_root := parse_with_file(tokens, file_path)
-        set_defers_bodies(false)
-        parse_ended := time.mono_nanos()
-        import_timings.read_us += (lex_started - read_started) / 1000
-        import_timings.lex_us += (parse_started - lex_started) / 1000
-        import_timings.parse_us += (parse_ended - parse_started) / 1000
-        import_timings.files.push((file_path, (parse_ended - read_started) / 1000))
-        if parser_has_errors():
-            walk.errors = parser_diagnostics()
-            return roots
-        note_file_nodes(range_start, node_count(), file_path)
-        walk.module_paths.insert(mod_root, canon_path)
-        walk.module_files.insert(mod_root, file_path)
-        sub_roots := resolve_imports(mod_root, file_path)!
-        if not walk.errors.is_empty():
-            return roots
-        unfinished_files.pop()
-        roots.extend(sub_roots)
-        roots.push(mod_root)
+        keep_tests := keeps_tests_of(canon_path)
+        defer_this := defers_std_bodies and has_deferrable_bodies(canon_path, file_path)
+        if parsed_ast_cache_enabled and not defer_this:
+            mut was_hit := false
+            mut mod_imports: List[String] := []
+            mut mod_positions: List[(Int, Int)] := []
+            mut rel_nodes: List[Node] := []
+            mut root_offset := 0
+            mut placed_in_arena := false
+            mut placed_start := 0
+            mut placed_root := -1
+            if let hit = lookup_parsed_ast(file_path, keep_tests, content):
+                was_hit = true
+                last_ast_cache_hits += 1
+                import_timings.ast_hits += 1
+                import_timings.read_us += (read_ended - read_started) / 1000
+                if not hit.diagnostics.is_empty():
+                    walk.errors = hit.diagnostics.copy()
+                    return roots
+                mod_imports = hit.imports
+                mod_positions = hit.import_pos
+                rel_nodes = hit.nodes
+                root_offset = hit.root_offset
+            else:
+                lex_started := time.mono_nanos()
+                tokens := lex_all(if keep_tests: content else: without_tests(content))
+                mark := node_count()
+                parse_started := time.mono_nanos()
+                set_defers_bodies(false)
+                parsed_root := parse_with_file(tokens, file_path)
+                parse_ended := time.mono_nanos()
+                import_timings.read_us += (read_ended - read_started) / 1000
+                import_timings.lex_us += (parse_started - lex_started) / 1000
+                import_timings.parse_us += (parse_ended - parse_started) / 1000
+                import_timings.files.push((file_path, (parse_ended - read_started) / 1000))
+                if parser_has_errors():
+                    diags := parser_diagnostics()
+                    truncate_arena(mark)
+                    store_parsed_ast_entry(ParsedAstCacheEntry(file_path, keep_tests, content, [], -1, [], [], diags.copy()))
+                    walk.errors = diags
+                    return roots
+                mod_imports = find_imports(parsed_root)
+                mod_positions = import_positions(parsed_root, mod_imports)
+                rel_nodes = extract_relative_nodes(mark, node_count())
+                root_offset = parsed_root - mark
+                store_parsed_ast_entry(ParsedAstCacheEntry(file_path, keep_tests, content, rel_nodes, root_offset, mod_imports, mod_positions, []))
+                if mod_imports.is_empty():
+                    placed_in_arena = true
+                    placed_start = mark
+                    placed_root = parsed_root
+                else:
+                    truncate_arena(mark)
+            mut sub_roots: List[Int] := []
+            if not mod_imports.is_empty():
+                sub_roots = walk_imports(mod_imports, mod_positions, file_path, for_builtins)!
+                if not walk.errors.is_empty():
+                    return roots
+            mut mod_root := placed_root
+            if placed_in_arena:
+                note_file_nodes(placed_start, node_count(), file_path)
+            else:
+                reloc_started := time.mono_nanos()
+                range_start := node_count()
+                shift := append_relocated_nodes(rel_nodes, 0)
+                mod_root = root_offset + shift
+                respell_imports(mod_root, file_path)
+                note_file_nodes(range_start, node_count(), file_path)
+                reloc_ended := time.mono_nanos()
+                if was_hit:
+                    import_timings.parse_us += (reloc_ended - reloc_started) / 1000
+                    import_timings.files.push((file_path, (read_ended - read_started + reloc_ended - reloc_started) / 1000))
+            walk.module_paths.insert(mod_root, canon_path)
+            walk.module_files.insert(mod_root, file_path)
+            unfinished_files.pop()
+            roots.extend(sub_roots)
+            roots.push(mod_root)
+        else:
+            lex_started := time.mono_nanos()
+            tokens := lex_all(if keep_tests: content else: without_tests(content))
+            range_start := node_count()
+            parse_started := time.mono_nanos()
+            set_defers_bodies(defer_this)
+            mod_root := parse_with_file(tokens, file_path)
+            set_defers_bodies(false)
+            parse_ended := time.mono_nanos()
+            import_timings.read_us += (read_ended - read_started) / 1000
+            import_timings.lex_us += (parse_started - lex_started) / 1000
+            import_timings.parse_us += (parse_ended - parse_started) / 1000
+            import_timings.files.push((file_path, (parse_ended - read_started) / 1000))
+            if parser_has_errors():
+                walk.errors = parser_diagnostics()
+                return roots
+            note_file_nodes(range_start, node_count(), file_path)
+            walk.module_paths.insert(mod_root, canon_path)
+            walk.module_files.insert(mod_root, file_path)
+            sub_roots := resolve_imports(mod_root, file_path)!
+            if not walk.errors.is_empty():
+                return roots
+            unfinished_files.pop()
+            roots.extend(sub_roots)
+            roots.push(mod_root)
     return roots
 
 # forget the last program, ahead of resolve_imports. the arena holds the nodes of the entry file
@@ -569,6 +838,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     walk = ImportWalk(stdlib_root: found_stdlib_root.unwrap_or(""), entry_directory: paths.dir(entry), visited: {entry})
     unfinished_files = [entry]
     import_timings = WalkTimings()
+    last_ast_cache_hits = 0
     runtime_files.clear()
     keeps_tests = with_tests
     keeps_std_tests = is_std_file(source_path)
@@ -632,3 +902,93 @@ test "a name in a comment or a text is no call":
     assert_eq(modules_for("# a Set[Int], or read_file\nfn main():\n    print(\"Set[Int] assert\")\n"), "")
     # indexing loads text before types are known, but neither xs[0] nor Sum(1).add(2) pulls maps or sets
     assert_eq(modules_for("fn main():\n    xs := [1]\n    xs[0] = 2\n    Sum(1).add(2)\n"), "text")
+
+fn dump_ast_subtree(idx: Int, base: Int, out: List[String]):
+    n := get_node(idx)
+    mut kids: List[String] := []
+    for c in n.children:
+        kids.push((c - base).to_string())
+    ta := if n.type_args >= 0: (n.type_args - base).to_string() else: "-1"
+    out.push("{n.kind}|{n.value}|{n.line}:{n.col}|{n.name_line}:{n.name_col}|{ta}|{n.is_unsafe}|[{kids.join(\",\")}]")
+    for c in n.children:
+        dump_ast_subtree(c, base, out)
+
+test "parsed AST cache reproduces every node field identically and invalidates on edits":
+    src_a := "pub struct Box[T]:\n    pub val: T\n\npub fn make(x: Int) -> Int:\n    return x + 1\n\ntest \"hidden\":\n    assert_eq(make(1), 2)\n"
+    src_b := "pub struct Box[T]:\n    pub val: T\n\npub fn make(x: Int) -> Int:\n    return x + 2\n\ntest \"hidden\":\n    assert_eq(make(1), 3)\n"
+    assert_eq(src_a.len(), src_b.len())
+    set_source_overlay("__astc_dep.pith", src_a)
+    set_source_overlay("__astc_main.pith", "import __astc_dep\n\nfn main():\n    print(__astc_dep.make(1).to_string())\n")
+
+    # uncached baseline parse
+    set_parsed_ast_cache_enabled(false)
+    clear_parsed_ast_cache()
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    uncached_roots := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(uncached_roots.len(), 1)
+    mut expected_dump: List[String] := []
+    dump_ast_subtree(uncached_roots[0], 0, expected_dump)
+
+    # cached cold walk then warm walk
+    set_parsed_ast_cache_enabled(true)
+    clear_parsed_ast_cache()
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    r1 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 0)
+    assert_eq(parsed_ast_cache_size(), 1)
+
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    r2 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 1)
+    mut cached_dump: List[String] := []
+    dump_ast_subtree(r2[0], 0, cached_dump)
+    assert_eq(cached_dump.join("\n"), expected_dump.join("\n"))
+
+    # same-length edit must miss and re-parse with updated literal
+    set_source_overlay("__astc_dep.pith", src_b)
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    r3 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 0)
+    mut edited_dump: List[String] := []
+    dump_ast_subtree(r3[0], 0, edited_dump)
+    assert(edited_dump.join("\n") != expected_dump.join("\n"))
+
+    # keeps_tests=false uses a distinct cache key from keeps_tests=true
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", false)
+    _r4 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 0)
+    assert_eq(parsed_ast_cache_size(), 2)
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", false)
+    _r5 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 1)
+
+    # parse error is cached cleanly and cleared once fixed
+    set_source_overlay("__astc_dep.pith", "pub fn broken(:\n")
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    _r6 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert(driver_has_parse_errors())
+    err1 := get_driver_parse_diagnostics()
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    _r7 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert_eq(last_walk_ast_cache_hits(), 1)
+    assert(driver_has_parse_errors())
+    assert_eq(get_driver_parse_diagnostics().len(), err1.len())
+
+    set_source_overlay("__astc_dep.pith", src_a)
+    truncate_arena(0)
+    begin_driver("__astc_main.pith", true)
+    _r8 := resolve_import_list(["__astc_dep"], [(1, 1)], "__astc_main.pith")!
+    assert(not driver_has_parse_errors())
+    assert_eq(last_walk_ast_cache_hits(), 0)
+
+    set_parsed_ast_cache_enabled(false)
+    clear_parsed_ast_cache()
+    clear_source_overlays()

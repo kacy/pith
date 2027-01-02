@@ -363,6 +363,147 @@ pub fn done():
     else:
         print("{passed} passed, {failed} failed")
 
+# ===============================================================
+# Micro-benchmarking
+# ===============================================================
+
+BENCH_MAX_ITERS := 100_000_000
+BENCH_MAX_DURATION_MS := 3_600_000
+BENCH_KEEP_GATE := AtomicInt(0)
+
+# Configuration for micro-benchmark calibration and measurement.
+pub struct BenchOptions:
+    # Unmeasured warmup calls run before calibration.
+    pub warmup_iters: Int
+    # Target minimum duration in milliseconds for each measured round.
+    pub min_duration_ms: Int
+    # Number of measured rounds used for summary statistics.
+    pub rounds: Int
+    # Lower bound on iterations executed in each round.
+    pub min_iters: Int
+
+# Return default benchmark options (3 warmup iterations, 50 ms minimum per round, 5 rounds, 1 minimum iteration).
+pub fn bench_options() -> BenchOptions:
+    return BenchOptions(warmup_iters: 3, min_duration_ms: 50, rounds: 5, min_iters: 1)
+
+# Summary statistics collected by `bench` or `bench_with`.
+pub struct BenchResult:
+    # Label identifying the benchmark.
+    pub name: String
+    # Number of measured rounds executed.
+    pub rounds: Int
+    # Number of work calls executed per round.
+    pub iters_per_round: Int
+    # Fastest round duration in nanoseconds per operation.
+    pub min_ns: Float
+    # Median round duration in nanoseconds per operation.
+    pub median_ns: Float
+    # Mean round duration in nanoseconds per operation.
+    pub mean_ns: Float
+    # 95th percentile round duration in nanoseconds per operation.
+    pub p95_ns: Float
+    # Throughput in operations per second computed from median_ns.
+    pub ops_per_sec: Float
+
+fn format_bench_ns(ns: Float) -> String:
+    if ns < 1000.0:
+        return "{fmt_float(ns, 1)} ns/op"
+    if ns < 1000000.0:
+        return "{fmt_float(ns / 1000.0, 2)} us/op"
+    if ns < 1000000000.0:
+        return "{fmt_float(ns / 1000000.0, 2)} ms/op"
+    return "{fmt_float(ns / 1000000000.0, 3)} s/op"
+
+impl BenchResult:
+    # Format the benchmark result as a single readable summary line.
+    pub fn format() -> String:
+        return "{self.name}: median {format_bench_ns(self.median_ns)} (min {format_bench_ns(self.min_ns)}, mean {format_bench_ns(self.mean_ns)}, p95 {format_bench_ns(self.p95_ns)}, {fmt_float(self.ops_per_sec, 1)} ops/s, {self.iters_per_round} iters x {self.rounds} rounds)"
+
+# Return `value` unchanged while acting as an optimization barrier so benchmarked work is not removed.
+pub fn keep[T](value: T) -> T:
+    if BENCH_KEEP_GATE.load() != 0:
+        print("{value}")
+    return value
+
+fn sort_floats(values: List[Float]) -> List[Float]:
+    mut out := values.copy()
+    mut i := 1
+    while i < out.len():
+        cur := out[i]
+        mut j := i
+        while j > 0 and out[j - 1] > cur:
+            out[j] = out[j - 1]
+            j -= 1
+        out[j] = cur
+        i += 1
+    return out
+
+# Run a micro-benchmark with explicit calibration and round options.
+pub fn bench_with(name: String, opts: BenchOptions, work: fn()) -> BenchResult:
+    warmup := max(opts.warmup_iters, 0)
+    rounds := max(opts.rounds, 1)
+    min_iters := clamp(opts.min_iters, 1, BENCH_MAX_ITERS)
+    min_duration_ns := clamp(opts.min_duration_ms, 0, BENCH_MAX_DURATION_MS) * 1_000_000
+
+    for _w in 0..warmup:
+        work()
+
+    mut iters := min_iters
+    if min_duration_ns > 0:
+        while iters < BENCH_MAX_ITERS:
+            t0 := time_nanos()
+            for _i in 0..iters:
+                work()
+            elapsed := time_nanos() - t0
+            if elapsed >= min_duration_ns:
+                break
+            if elapsed <= 0:
+                iters = min(iters * 10, BENCH_MAX_ITERS)
+            else:
+                est := iters.to_float() * (min_duration_ns.to_float() / elapsed.to_float())
+                mut next_iters := BENCH_MAX_ITERS
+                if est < BENCH_MAX_ITERS.to_float():
+                    next_iters = est.to_int() + 1
+                doubled := min(iters * 2, BENCH_MAX_ITERS)
+                if next_iters < doubled:
+                    next_iters = doubled
+                iters = next_iters
+
+    mut samples: List[Float] := []
+    mut total_ns := 0.0
+    for _r in 0..rounds:
+        start := time_nanos()
+        for _i in 0..iters:
+            work()
+        elapsed := max(time_nanos() - start, 0)
+        per_op := elapsed.to_float() / iters.to_float()
+        samples.push(per_op)
+        total_ns += per_op
+
+    ordered := sort_floats(samples)
+    n := ordered.len()
+    min_ns := ordered[0]
+    mean_ns := total_ns / n.to_float()
+    median_ns := if n % 2 == 1: ordered[n / 2] else: (ordered[n / 2 - 1] + ordered[n / 2]) / 2.0
+    p95_idx := clamp(((n * 95 + 99) / 100) - 1, 0, n - 1)
+    p95_ns := ordered[p95_idx]
+    ops_per_sec := if median_ns > 0.0: 1_000_000_000.0 / median_ns else: 0.0
+
+    return BenchResult(
+        name: name,
+        rounds: rounds,
+        iters_per_round: iters,
+        min_ns: min_ns,
+        median_ns: median_ns,
+        mean_ns: mean_ns,
+        p95_ns: p95_ns,
+        ops_per_sec: ops_per_sec,
+    )
+
+# Run a micro-benchmark using `bench_options()` defaults.
+pub fn bench(name: String, work: fn()) -> BenchResult:
+    return bench_with(name, bench_options(), work)
+
 test "testing helpers count passing checks":
     reset_counts()
     silence_output()
@@ -537,6 +678,66 @@ test "a table of input and expected pairs reads as a table":
 ], fn(c: (String, Int)) => c.0.len() == c.1)
 
     assert(pass_total() == 3)
+    assert(failure_count() == 0)
+
+    reset_counts()
+
+test "bench_options, keep, bench_with, and BenchResult.format work":
+    reset_counts()
+    silence_output()
+
+    defaults := bench_options()
+    assert(defaults.warmup_iters >= 1)
+    assert(defaults.min_duration_ms >= 10)
+    assert(defaults.rounds >= 3)
+    assert(defaults.min_iters >= 1)
+
+    assert_eq(keep(42), 42)
+    assert_eq(keep("hello"), "hello")
+    assert_eq(keep(true), true)
+    assert_eq(keep([1, 2, 3]).len(), 3)
+    assert_eq(keep(defaults).rounds, defaults.rounds)
+
+    opts := BenchOptions(warmup_iters: 1, min_duration_ms: 1, rounds: 3, min_iters: 10)
+    res := bench_with("sum-loop", opts, fn():
+        mut acc := 0
+        for i in 0..200:
+            acc += i
+        keep(acc)
+    )
+    assert_eq(res.name, "sum-loop")
+    assert_eq(res.rounds, 3)
+    assert(res.iters_per_round >= 10)
+    assert(res.min_ns >= 0.0)
+    assert(res.min_ns <= res.median_ns)
+    assert(res.median_ns <= res.p95_ns)
+    assert(res.mean_ns >= res.min_ns)
+    if res.median_ns > 0.0:
+        assert(res.ops_per_sec > 0.0)
+    line := res.format()
+    assert(line.contains("sum-loop:"))
+    assert(line.contains("median"))
+    assert(line.contains("ops/s"))
+    assert(line.contains("3 rounds"))
+
+    # Even-round median and zero-duration min_iters fast path.
+    fast_opts := BenchOptions(warmup_iters: 0, min_duration_ms: 0, rounds: 4, min_iters: 5)
+    fast := bench_with("fast-op", fast_opts, fn():
+        mut acc := 0
+        for i in 0..50:
+            acc += i
+        keep(acc)
+    )
+    assert_eq(fast.rounds, 4)
+    assert_eq(fast.iters_per_round, 5)
+    assert(fast.min_ns <= fast.median_ns)
+    assert(fast.median_ns <= fast.p95_ns)
+
+    # Unit formatting scales across ns, us, ms, and s.
+    assert(format_bench_ns(25.5).ends_with("ns/op"))
+    assert(format_bench_ns(12500.0).ends_with("us/op"))
+    assert(format_bench_ns(4500000.0).ends_with("ms/op"))
+    assert(format_bench_ns(2500000000.0).ends_with("s/op"))
     assert(failure_count() == 0)
 
     reset_counts()

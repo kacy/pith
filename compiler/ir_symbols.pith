@@ -9,7 +9,7 @@ from types import is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_base_decl_name, ir_declared_function_symbol, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
 from ir_state import ir_current_module_path, ir_main_is_called, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_generic_method_owner_param_counts, GenericInstance, ir_generic_instances, ir_generic_instance_queue, ir_internal_error
-from ir_types import ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind
+from ir_types import ir_is_word_key_name, ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind
 
 # ===========================================================================
 # Static callee & module-alias resolution
@@ -313,13 +313,13 @@ pub fn ir_resolve_type_node_with_subst(type_idx: Int, generic_params: List[Strin
         if tn.value == "Map":
             if tn.children.len() > 0:
                 key_type := ir_resolve_type_node_with_subst(tn.children[0], generic_params, concrete_types)
-                if key_type == "int":
+                if ir_is_word_key_name(key_type):
                     return "map_int"
             return "map"
         if tn.value == "Set":
             if tn.children.len() > 0:
                 elem_type := ir_resolve_type_node_with_subst(tn.children[0], generic_params, concrete_types)
-                if elem_type == "int":
+                if ir_is_word_key_name(elem_type):
                     return "set_int"
             return "set"
         return ir_resolve_type_hint(tn.value)
@@ -334,12 +334,12 @@ pub fn ir_resolve_type_node_with_subst(type_idx: Int, generic_params: List[Strin
             return "list"
         if base.value == "Map":
             key_type := ir_resolve_type_node_with_subst(tn.children[1], generic_params, concrete_types)
-            if key_type == "int":
+            if ir_is_word_key_name(key_type):
                 return "map_int"
             return "map"
         if base.value == "Set":
             elem_type := ir_resolve_type_node_with_subst(tn.children[1], generic_params, concrete_types)
-            if elem_type == "int":
+            if ir_is_word_key_name(elem_type):
                 return "set_int"
             return "set"
         return ir_resolve_type_hint(base.value)

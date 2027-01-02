@@ -1950,6 +1950,19 @@ pub fn get_float_or(handle: Int, key: String, default_value: Float) -> Float:
         return float_from_bits(node_payload(node))
     return default_value
 
+# a required float field, or a typed decode error.
+# accepts YAML float nodes and widens integer nodes (for example, 3 reads as 3.0).
+pub fn require_float(handle: Int, key: String) -> Float!YamlDecodeError:
+    node := map_lookup(handle, key)
+    if node < 0:
+        fail yaml_decode_fail("missing float field: " + key)
+    kind := node_kind(node)
+    if kind == "float":
+        return float_from_bits(node_payload(node))
+    if kind == "int":
+        return node_payload(node).to_float()
+    fail yaml_decode_fail("expected float field: " + key)
+
 # a bool field, or false when it is missing or holds another kind.
 pub fn get_bool(handle: Int, key: String) -> Bool:
     return scalar_bool(map_lookup(handle, key))
@@ -1989,6 +2002,15 @@ pub fn get_array(handle: Int, key: String) -> Int:
     if node_kind(node) == "seq":
         return node
     return -1
+
+# a required sequence handle by key, or a typed decode error.
+pub fn require_array(handle: Int, key: String) -> Int!YamlDecodeError:
+    node := map_lookup(handle, key)
+    if node < 0:
+        fail yaml_decode_fail("missing array field: " + key)
+    if node_kind(node) != "seq":
+        fail yaml_decode_fail("expected array field: " + key)
+    return node
 
 # the keys of a mapping in document order. empty for anything else.
 pub fn keys(handle: Int) -> List[String]:
@@ -2050,11 +2072,105 @@ fn field_int(handle: Int, key: String) -> Int!YamlDecodeError:
 fn field_bool(handle: Int, key: String) -> Bool!YamlDecodeError:
     return require_bool(handle, key)
 
+fn field_float(handle: Int, key: String) -> Float!YamlDecodeError:
+    return require_float(handle, key)
+
 fn field_struct[T](handle: Int, key: String) -> T!YamlDecodeError:
     return decode_fields[T](require_table(handle, key)!)
 
-# decodes a YAML mapping handle into a concrete struct with public
-# string/int/bool fields.
+fn field_list[T](handle: Int, key: String) -> List[T]!YamlDecodeError:
+    return node_elements[T](require_array(handle, key)!, key)
+
+fn field_map[T](handle: Int, key: String) -> Map[String, T]!YamlDecodeError:
+    return node_members[T](require_table(handle, key)!, key)
+
+fn node_elements[T](seq: Int, path: String) -> List[T]!YamlDecodeError:
+    mut out: List[T] := []
+    count := array_len(seq)
+    for i in 0..count:
+        out.push(node_value[T](array_get(seq, i), path, i)!)
+    return out
+
+fn node_members[T](mapping: Int, path: String) -> Map[String, T]!YamlDecodeError:
+    mut out: Map[String, T] := {}
+    off := node_payload(mapping)
+    count := node_count(mapping)
+    # resolve duplicate keys with last-wins semantics while preserving key order
+    mut last_values: Map[String, Int] := {}
+    for i in 0..count:
+        last_values[map_keys_flat[off + i]] = map_values_flat[off + i]
+    mut seen: Map[String, Bool] := {}
+    for i in 0..count:
+        key := map_keys_flat[off + i]
+        if seen.contains_key(key):
+            continue
+        seen.insert(key, true)
+        out.insert(key, node_value[T](last_values[key], path + "." + key, -1)!)
+    return out
+
+# an element of a sequence or a mapping. the compiler writes the body, a call of node_int,
+# node_list[T] or another of the functions below.
+fn node_value[T](node: Int, path: String, index: Int) -> T!YamlDecodeError:
+    fail node_error("", path, index)
+
+fn node_path(path: String, index: Int) -> String:
+    if index < 0:
+        return path
+    return "{path}[{index}]"
+
+fn node_error(kind: String, path: String, index: Int) -> YamlDecodeError:
+    return yaml_decode_fail("expected {kind} element: {node_path(path, index)}")
+
+fn node_string(node: Int, path: String, index: Int) -> String!YamlDecodeError:
+    if node_kind(node) == "string":
+        return node_strings[node_payload(node)]
+    fail node_error("string", path, index)
+
+fn node_int(node: Int, path: String, index: Int) -> Int!YamlDecodeError:
+    if node_kind(node) == "int":
+        return node_payload(node)
+    fail node_error("int", path, index)
+
+fn node_bool(node: Int, path: String, index: Int) -> Bool!YamlDecodeError:
+    if node_kind(node) == "bool":
+        return node_payload(node) != 0
+    fail node_error("bool", path, index)
+
+# reads a float element, widening YAML integer scalars (e.g. 3 -> 3.0).
+fn node_float(node: Int, path: String, index: Int) -> Float!YamlDecodeError:
+    kind := node_kind(node)
+    if kind == "float":
+        return float_from_bits(node_payload(node))
+    if kind == "int":
+        return node_payload(node).to_float()
+    fail node_error("float", path, index)
+
+# reads an optional element, decoding YAML null (~, null, empty) as none.
+fn node_optional[T](node: Int, path: String, index: Int) -> T?!YamlDecodeError:
+    if node_kind(node) == "null":
+        return none
+    return node_value[T](node, path, index)!
+
+fn node_struct[T](node: Int, path: String, index: Int) -> T!YamlDecodeError:
+    if node_kind(node) != "map":
+        fail node_error("map", path, index)
+    made := decode_fields[T](node)
+    if made.is_err:
+        fail yaml_decode_fail("{node_path(path, index)}: {made.err.message}")
+    return made.ok
+
+fn node_list[T](node: Int, path: String, index: Int) -> List[T]!YamlDecodeError:
+    if node_kind(node) != "seq":
+        fail node_error("list", path, index)
+    return node_elements[T](node, node_path(path, index))
+
+fn node_map[T](node: Int, path: String, index: Int) -> Map[String, T]!YamlDecodeError:
+    if node_kind(node) != "map":
+        fail node_error("map", path, index)
+    return node_members[T](node, node_path(path, index))
+
+# decodes a YAML mapping handle into a concrete struct with public fields (String, Int, Bool,
+# Float, optionals, nested structs, List[T], List[T?], Map[String, T], and Map[String, T?]).
 pub fn decode[T](handle: Int) -> T!YamlDecodeError:
     return decode_fields[T](handle)
 
@@ -2452,3 +2568,40 @@ test "yaml parse_file enforces MAX_DOCUMENT_BYTES before loading":
     big_path := dir + "/big.yaml"
     assert(fs.write(big_path, "a: 1\n" + "#".repeat(MAX_DOCUMENT_BYTES))!)
     assert_eq(parse_file(big_path), -1)
+
+struct YamlWidenedEndpoint:
+    pub host: String
+    pub weight: Float
+
+struct YamlWidenedConfig:
+    pub ratio: Float
+    pub whole_as_float: Float
+    pub tags: List[String]
+    pub maybe_ints: List[Int?]
+    pub limits: Map[String, Int]
+    pub maybe_floats: Map[String, Float?]
+    pub endpoints: List[YamlWidenedEndpoint]
+    pub by_name: Map[String, YamlWidenedEndpoint]
+
+test "yaml typed decode supports float, list, map, and optional elements":
+    doc := "ratio: 0.75\nwhole_as_float: 3\ntags:\n  - api\n  - web\nmaybe_ints: [1, null, 3]\nlimits:\n  fast: 100\n  slow: 10\nmaybe_floats:\n  a: 2.5\n  b: ~\n  c: 4\nendpoints:\n  - host: a.local\n    weight: 1.5\n  - host: b.local\n    weight: 2\nby_name:\n  primary:\n    host: p.local\n    weight: 5.0\n"
+    cfg := decode_text[YamlWidenedConfig](doc)!
+    assert_eq(cfg.ratio, 0.75)
+    assert_eq(cfg.whole_as_float, 3.0)
+    assert_eq(cfg.tags, ["api", "web"])
+    assert_eq(cfg.maybe_ints.len(), 3)
+    assert_eq(cfg.maybe_ints[0].unwrap_or(-1), 1)
+    assert(cfg.maybe_ints[1] == none)
+    assert_eq(cfg.maybe_ints[2].unwrap_or(-1), 3)
+    assert_eq(cfg.limits["fast"], 100)
+    assert_eq(cfg.limits["slow"], 10)
+    assert_eq(cfg.maybe_floats["a"].unwrap_or(-1.0), 2.5)
+    assert(cfg.maybe_floats["b"] == none)
+    assert_eq(cfg.maybe_floats["c"].unwrap_or(-1.0), 4.0)
+    assert_eq(cfg.endpoints.len(), 2)
+    assert_eq(cfg.endpoints[0].host, "a.local")
+    assert_eq(cfg.endpoints[1].weight, 2.0)
+    assert_eq(cfg.by_name["primary"].host, "p.local")
+    bad := decode_text[YamlWidenedEndpoint]("host: a\nweight: nope\n")
+    assert(bad.is_err)
+    assert(bad.err.message.contains("expected float field: weight"))

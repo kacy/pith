@@ -163,9 +163,14 @@ fn plan_modules(program: Program) -> List[Module]:
 
 # lower a program and plan its modules.
 pub fn new_module_writer(program: Program) -> ModuleWriter!:
+    program.sources.debug_info = program.runtime.is_on("debug_info")
     mut numbers: Map[String, Int] := {}
     for function, number in program.order:
         numbers[function.name] = number
+        sym := program.symbol_of(function.name)
+        unprefixed := sym.strip_prefix("@").unwrap_or(sym)
+        unquoted := unprefixed.strip_prefix("\"").unwrap_or(unprefixed)
+        program.sources.functions[number].symbol = unquoted.strip_suffix("\"").unwrap_or(unquoted)
     mut start := program.runtime.prelude
     mut attributes := ATTRIBUTES
     if program.runtime.is_on("address"):
@@ -347,9 +352,13 @@ impl ModuleWriter:
     pub fn table_facts(at: Int) -> String:
         return self.program.sources.facts(at, self.modules.len(), self.modules[at].named)
 
+    # deterministic source_filename prefix for DWARF debug modules, or "" when debug info is off.
+    pub fn source_header(at: Int) -> String:
+        return if self.program.runtime.is_on("debug_info"): "source_filename = \"module_{at}.ll\"\n" else: ""
+
     # the text of a module.
     pub fn text(at: Int) -> String:
-        return self.start + self.own_text(at)
+        return self.source_header(at) + self.start + self.own_text(at)
 
     # the text of a module without `start`, which is the same for all.
     fn own_text(at: Int) -> String:

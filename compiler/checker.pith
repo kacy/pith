@@ -370,21 +370,25 @@ fn check_declaration_type_bounds(node: Node):
                 check_type_annotation_bounds(vc)
 
 fn check_declaration(node_idx: Int):
+    prev := checker_set_current_node(node_idx)
     node := get_node(node_idx)
     if node.kind == "threadlocal":
         enter_guard_lambda()
         check_declaration(node.children[0])
         leave_guard_lambda()
         refuse_array(node.children[0], c_get_expr_type(node.children[0]), "a threadlocal")
+        checker_restore_current_node(prev)
         return
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
         if extern_library(node) != "":
             check_extern_declaration(node_idx, node)
+            checker_restore_current_node(prev)
             return
         if is_deferred_body(node_idx):
             defer_check(node_idx, none, "", -1, false)
+            checker_restore_current_node(prev)
             return
         prev_fn := walk.current_checked_fn_idx
         walk.current_checked_fn_idx = node_idx
@@ -403,12 +407,13 @@ fn check_declaration(node_idx: Int):
     elif node.kind == "binding":
         check_binding_statement(node_idx, program.current_scope)
     elif node.kind == "impl_decl":
-        check_implementation_declaration(node)
+        check_implementation_declaration(node_idx, node)
     elif node.kind == "test_decl":
         check_test_declaration(node)
     if node.kind == "binding" or node.kind == "struct_decl":
         check_unlocks_since(0, node_idx)
     check_missing_returns(node_idx)
+    checker_restore_current_node(prev)
 
 fn check_generic_struct_non_param_fields(node: Node):
     generic_params := collect_generic_parameter_names(node)
@@ -418,11 +423,13 @@ fn check_generic_struct_non_param_fields(node: Node):
             continue
         if type_node_mentions(cn.children[0], generic_params):
             continue
+        prev_field := checker_set_current_node(child)
         fname := binding_name(cn.value)
         ftid := resolve_type_implementation(cn.children[0])
         if cn.value.contains(" weak"):
             check_weak_field(fname, ftid)
         check_field_default(cn, ftid)
+        checker_restore_current_node(prev_field)
 
 # hold the default of a field to `declared`, the type of the field. a default can use what a
 # function in its place could: every function and type of the module, and the globals above.
@@ -554,7 +561,7 @@ fn check_impl_header(target_idx: Int, interface_idx: Int) -> Bool:
         return false
     return true
 
-fn check_implementation_declaration(node: Node):
+fn check_implementation_declaration(node_idx: Int, node: Node):
     first_type_node := get_node(node.children[0])
     has_interface := node.children.len() > 1 and node_kind(node.children[1]) == "for_type"
     target_idx := if has_interface: node_child(node.children[1], 0) else: node.children[0]
@@ -566,7 +573,7 @@ fn check_implementation_declaration(node: Node):
         return
 
     if method_start == 2 and iface_type_base_name(first_type_node) == "Drop":
-        check_drop_implementation(node, concrete_name, method_start)
+        check_drop_implementation(node_idx, node, concrete_name, method_start)
 
     # the module's own declaration first: the global table holds whichever
     # module registered the name last, which can be another module's plain
@@ -733,7 +740,8 @@ fn check_implementation_declaration(node: Node):
 # exactly `fn drop()`: no parameters, no return, since the runtime hands the
 # body the bare pointer and reads nothing back. `Drop` is a language-level
 # interface, so no declaration of it is needed or looked for.
-fn check_drop_implementation(node: Node, concrete_name: String, method_start: Int):
+fn check_drop_implementation(impl_idx: Int, node: Node, concrete_name: String, method_start: Int):
+    prev := checker_set_current_node(impl_idx)
     prefix := "impl Drop for " + concrete_name + ": "
     mut is_struct := false
     if has_generic_declaration(concrete_name):
@@ -742,13 +750,16 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
     else:
         tid := lookup_type_id(concrete_name)
         if tid < 0:
+            checker_restore_current_node(prev)
             return
         is_struct = get_type_info(tid).kind == TypeKind.Struct
     if not is_struct:
-        report_error("E268", prefix + "only a struct can implement Drop")
+        report_error_at(impl_idx, "E268", prefix + "only a struct can implement Drop")
+        checker_restore_current_node(prev)
         return
     if module_declares_struct(concrete_name) == false:
-        report_error("E268", prefix + "Drop must be implemented in the module that declares the struct")
+        report_error_at(impl_idx, "E268", prefix + "Drop must be implemented in the module that declares the struct")
+        checker_restore_current_node(prev)
         return
     mut found := false
     mut skip := method_start
@@ -764,17 +775,20 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
         if cn.kind != "fn_decl":
             continue
         if cn.value != "drop":
-            report_error("E268", prefix + "the impl may only declare drop(), not '" + cn.value + "'")
+            report_error_at(method_idx, "E268", prefix + "the impl may only declare drop(), not '" + cn.value + "'")
             continue
         found = true
+        prev_method := checker_set_current_node(method_idx)
         if declaration_has_generic_params(cn) or collect_function_param_types(cn).len() > 0:
-            report_error("E268", prefix + "drop() takes no parameters")
+            report_error_at(method_idx, "E268", prefix + "drop() takes no parameters")
         elif collect_function_return_type(cn) != TID_VOID:
-            report_error("E268", prefix + "drop() returns nothing")
+            report_error_at(method_idx, "E268", prefix + "drop() returns nothing")
         elif fn_decl_has_holding(method_idx):
             report_error_at(method_idx, "E268", prefix + "drop() cannot declare holding")
+        checker_restore_current_node(prev_method)
     if found == false:
-        report_error("E268", prefix + "the impl must declare fn drop()")
+        report_error_at(impl_idx, "E268", prefix + "the impl must declare fn drop()")
+    checker_restore_current_node(prev)
 
 # E318: a `drop` that lets `self` escape. the runtime frees the struct as
 # soon as drop returns, so any reference to it kept past that point dangles.
@@ -1125,7 +1139,7 @@ fn check_test_declaration(node: Node):
 # ---------------------------------------------------------------
 
 fn check_statement(node_idx: Int, scope_id: Int):
-    checker_set_current_node(node_idx)
+    prev := checker_set_current_node(node_idx)
     node := get_node(node_idx)
     if node.kind == "binding":
         check_binding_statement(node_idx, scope_id)
@@ -1165,6 +1179,7 @@ fn check_statement(node_idx: Int, scope_id: Int):
             discard_arm_values(node_idx)
         c_check_expr(node_idx, scope_id)
         check_sorted_copy_is_used(node_idx, node)
+    checker_restore_current_node(prev)
 
 # `sort` returns a sorted copy, so a statement that is only the call leaves the
 # list in its old order.
@@ -2836,7 +2851,7 @@ fn inductive_all_shards_guard_key(if_node: Node, scope_id: Int) -> String:
 fn check_condition(cond_idx: Int, scope_id: Int):
     tid := c_check_expr(cond_idx, scope_id)
     if not is_error_type(tid) and tid != TID_BOOL:
-        report_error("E200", "condition must be Bool, got " + type_text(tid))
+        report_error_at(cond_idx, "E200", "condition must be Bool, got " + type_text(tid))
 
 fn check_if_statement(node: Node, scope_id: Int):
     # children: [condition, then, elif..., else?]
@@ -3761,11 +3776,15 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     writes := called == "json.encode_value"
     if not writes:
         note_decoded_type(checker_current_node_index(), target)
-    if get_type_info(target).kind != TypeKind.Struct or has_no_known_fields(target):
-        report_error("E219", "{called} {if writes: "writes" else: "makes"} a struct, not {type_text(target)}")
+    top_container_ok := ["json.decode", "json.decode_text", "json.decode_file", "json.encode_value"].contains(called)
+    target_info := get_type_info(target)
+    is_valid_top := (target_info.kind == TypeKind.Struct and not has_no_known_fields(target)) or (top_container_ok and (target_info.kind == TypeKind.List or (target_info.kind == TypeKind.Map and target_info.key_type == TID_STRING)))
+    if not is_valid_top:
+        expected := if top_container_ok: "a struct, List, or Map[String, T]" else: "a struct"
+        report_error("E219", "{called} {if writes: "writes" else: "makes"} {expected}, not {type_text(target)}")
         return false
     visited: Map[Int, Bool] := {}
-    problem := undecodable(target, module == "std.json", "", [], visited)
+    problem := undecodable(target, module, "", [], visited)
     if problem != "":
         report_error("E219", "{called} cannot {if writes: "write" else: "make"} {type_text(target)}: {problem}")
     return problem == ""
@@ -3774,24 +3793,55 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
 fn has_no_known_fields(tid: Int) -> Bool:
     return is_interface_type(tid) or ["Mutex", "WaitGroup", "Semaphore", "AtomicInt"].contains(get_type_name(tid))
 
+fn is_unit_enum(tid: Int) -> Bool:
+    info := get_type_info(tid)
+    if info.kind != TypeKind.Enum or info.variants.is_empty():
+        return false
+    for vlist in info.variant_types:
+        if vlist.len() > 0:
+            return false
+    return true
+
+fn is_json_primitive_name(name: String) -> Bool:
+    return ["String", "Int", "Bool", "Float", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64"].contains(name)
+
+fn is_config_scalar_tid(tid: Int) -> Bool:
+    info := get_type_info(tid)
+    return info.kind == TypeKind.Primitive and ["String", "Int", "Bool", "Float"].contains(info.name)
+
 # what keeps a decoder from making the value at `path`, whose type is `tid`, or "".
-# json.encode_value refuses the same, so that what it writes can be read back. every decoder
-# makes String, Int, Bool, structs with public fields, and optionals of those. json
-# has Float, List and Map[String, T] as well. a null in a list or a map has no meaning that
-# the decoders agree on, so an element isn't optional.
+# json.encode_value refuses the same, so that what it writes can be read back.
+#
+# std.json supports String, Int, Bool, Float, sized ints (Int8..UInt64, UInt), unit enums,
+# structs with public fields, optionals of those, List[T], List[T?], Map[String, T], and
+# Map[String, T?]. std.toml and std.yaml support String, Int, Bool, Float, structs, optionals,
+# List[T], List[T?], Map[String, T], and Map[String, T?]. std.config supports String, Int,
+# Bool, Float, structs, optionals, Map[String, T], and List of scalar elements only.
 #
 # `holders` are the structs that can't be made without this value, and `visited` all that
 # were looked at.
-fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visited: Map[Int, Bool]) -> String:
+fn undecodable(tid: Int, module: String, path: String, holders: List[Int], visited: Map[Int, Bool]) -> String:
     info := get_type_info(tid)
+    in_json := module == "std.json"
+    in_config := module == "std.config"
+    subject := if path == "": "the value" else: "'{path}'"
     match info.kind:
-        TypeKind.Primitive if ["String", "Int", "Bool"].contains(info.name) or in_json and info.name == "Float" => return ""
-        TypeKind.Optional if get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, in_json, path, [], visited)
-        TypeKind.List if in_json and get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, in_json, path, [], visited)
-        TypeKind.Map if in_json and info.key_type == TID_STRING and get_type_info(info.value_type).kind != TypeKind.Optional => return undecodable(info.value_type, in_json, path, [], visited)
+        TypeKind.Primitive if (in_json and is_json_primitive_name(info.name)) or (not in_json and ["String", "Int", "Bool", "Float"].contains(info.name)) => return ""
+        TypeKind.Enum if in_json and is_unit_enum(tid) => return ""
+        TypeKind.Optional if get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, module, path, [], visited)
+        TypeKind.List =>
+            if in_config:
+                if is_config_scalar_tid(info.inner):
+                    return ""
+                return "{subject} has the type {type_text(tid)} (config lists support String, Int, Float, and Bool elements only)"
+            elem_path := if path == "": "element" else: path
+            return undecodable(info.inner, module, elem_path, [], visited)
+        TypeKind.Map if info.key_type == TID_STRING and (not in_config or get_type_info(info.value_type).kind != TypeKind.Optional) =>
+            val_path := if path == "": "value" else: path
+            return undecodable(info.value_type, module, val_path, [], visited)
         TypeKind.Struct if not has_no_known_fields(tid) =>
             if holders.contains(tid):
-                return "'{path}' is in another {type_text(tid)}, and so on without an end"
+                return "{subject} is in another {type_text(tid)}, and so on without an end"
             if visited.contains_key(tid):
                 return ""
             visited.insert(tid, true)
@@ -3803,12 +3853,12 @@ fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visite
                     return "'{field}' is private"
                 if is_weak_field(tid, name):
                     return "'{field}' is weak, so nothing would own a decoded value"
-                problem := undecodable(info.field_types[i], in_json, field, inside, visited)
+                problem := undecodable(info.field_types[i], module, field, inside, visited)
                 if problem != "":
                     return problem
             return ""
-        _ => return "'{path}' has the type {type_text(tid)}"
-    return "'{path}' has the type {type_text(tid)}"
+        _ => return "{subject} has the type {type_text(tid)}"
+    return "{subject} has the type {type_text(tid)}"
 
 fn check_explicit_generic_callee_name(index_node: Node) -> String:
     if index_node.kind != "index" or index_node.children.len() < 1:
@@ -8330,6 +8380,7 @@ fn check_deferred_body(fn_idx: Int):
     pending_guard_checks = []
     pending_deferred_holding = []
     walk.current_checked_root_idx = check.root
+    prev_node := checker_set_current_node(fn_idx)
     node := get_node(fn_idx)
     if check.owner == none:
         walk.current_checked_fn_idx = fn_idx
@@ -8338,6 +8389,7 @@ fn check_deferred_body(fn_idx: Int):
         walk.current_checked_fn_idx = -1
         check_method_body(check.type_name, check.type_tid, fn_idx, node)
     check_missing_returns(fn_idx)
+    checker_restore_current_node(prev_node)
     finish_empty_literals()
     drain_generic_body_worklist()
     flush_pending_guard_checks()

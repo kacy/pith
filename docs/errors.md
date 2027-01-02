@@ -1759,18 +1759,20 @@ warning[E304]: public function 'serve' is missing a doc comment
 
 ### E306: strong reference cycle (warning)
 
-A struct holds a strong reference back to itself, directly (`next: Node?`) or
-through a chain of fields across other structs in the same module. A cycle of
-strong references keeps its own count above zero, so it is never reclaimed;
-mark the back edge `weak` (see [ownership.md](ownership.md)). A `weak` field
-is not an edge, and neither is a function-typed field. A cycle that runs
-through another module's structs is not visible to the linter and passes.
+A struct holds a strong reference back to itself, directly (`next: Node?`),
+through a chain of fields across structs in the same module or imported modules
+(including through generic struct instantiations, collections, tuples, results,
+enums, and interface value implementers), or through a closure stored on the
+struct that strongly captures the struct or an owning parent. A cycle of strong
+references keeps its own count above zero, so reference counting never reclaims
+it (see [ownership.md](ownership.md)).
 
-The warning is given at a field that names a struct directly or as an
-optional, since only such a field can be `weak`. A cycle made only of
-collection fields, such as a tree's `children: List[Entry]`, is not reported:
-a collection cannot be weak, and a tree closes a loop only if a node is put
-inside its own descendants. A parent pointer back up such a tree
+For struct fields, the warning appears at a field that names a struct directly
+or as an optional, since only those fields can be marked `weak`. A `weak` field
+is not an edge, and neither is a function-typed field on its own. A cycle made
+only of collection fields, such as a tree's `children: List[Entry]`, is not
+reported because a collection cannot be weak and a tree closes a loop only if a
+node is placed inside its own descendants. A parent pointer back up that tree
 (`parent: Entry?`) is reported.
 
 ```
@@ -1778,6 +1780,34 @@ warning[E306]: struct 'Node' holds a strong reference to itself through field 'n
   3 |     next: Node?
           ^
   fix: mark the back edge with `weak` (`weak next: ...`), see docs/ownership.md
+```
+
+For closures stored into a struct field or a struct's collection field, E306
+fires when the closure strongly captures the same struct binding or an owning
+struct whose fields reach the target struct.
+
+```
+warning[E306]: closure stored on 'Stream' captures 'self' strongly; a reference cycle between a struct and its closure is never reclaimed
+  7 |         self.on_data = fn(n: Int) => self.total + n
+              ^
+  fix: bind a weak reference before the closure (`weak w := self`) and capture `w` instead, see docs/ownership.md
+```
+
+Break a closure cycle by binding a `weak` local before the closure and
+capturing that weak local instead:
+
+```pith
+struct Stream:
+    total: Int
+    mut on_data: fn(Int) -> Int
+
+impl Stream:
+    fn attach():
+        weak w := self
+        self.on_data = fn(n: Int):
+            if let s = w:
+                return s.total + n
+            return 0
 ```
 
 ### E307: resource never closed (warning)

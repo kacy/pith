@@ -381,6 +381,13 @@ fn segments_have_params(segs: List[String]) -> Bool:
             return true
     return false
 
+struct IsolatedHandler:
+    handler: fn(Request) -> http.HttpResponse
+
+fn isolate_route_handler(handler: fn(Request) -> http.HttpResponse) -> fn(Request) -> http.HttpResponse:
+    box := IsolatedHandler(handler)
+    return fn(req: Request) => call_web_isolated(box.handler, req).0
+
 fn make_route(method: String, pattern: String, handler: fn(Request) -> http.HttpResponse) -> Route:
     segs := http.path_segments(pattern)
     has_p := segments_have_params(segs)
@@ -393,7 +400,7 @@ fn make_route(method: String, pattern: String, handler: fn(Request) -> http.Http
             if seg.starts_with(":") or seg.starts_with("*"):
                 pnames.push(seg.substring(1, seg.len()))
                 ppos.push(i)
-    return Route(method, pattern, segs, handler, has_p, is_wc, pnames, ppos)
+    return Route(method, pattern, segs, isolate_route_handler(handler), has_p, is_wc, pnames, ppos)
 
 # a middleware bound to a path prefix by group(): it only wraps requests
 # whose path lives under that prefix. the fn-type is written out longhand
@@ -1613,6 +1620,24 @@ test "the default app serves /metrics and records the request counter":
     assert(metrics_text.contains("# TYPE http_server_requests_total counter"))
     assert(metrics_text.contains("route=" + "\"" + "/obs-ping" + "\""))
 
+test "the default app /metrics includes positive process memory gauges":
+    app := new().get("/mem-ping", ping)
+    req := http.build_http_request(bytes.from_string_utf8("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    resp := app.serve(req)
+    assert_eq(resp.status, 200)
+    rendered := resp.to_bytes()!.to_string_utf8()!
+    assert(rendered.contains("# TYPE process_resident_memory_bytes gauge"))
+    assert(rendered.contains("# TYPE process_virtual_memory_bytes gauge"))
+    mut rss := 0.0
+    mut virt := 0.0
+    for line in rendered.split("\n"):
+        if let raw = line.strip_prefix("process_resident_memory_bytes "):
+            rss = parse_float(raw.trim())!
+        if let raw = line.strip_prefix("process_virtual_memory_bytes "):
+            virt = parse_float(raw.trim())!
+    assert(rss > 0.0)
+    assert(virt >= rss)
+
 test "a bare app has no observability middleware and no /metrics":
     app := bare().get("/", ping)
     port := 18991
@@ -2185,3 +2210,41 @@ test "group middleware cannot be bypassed via percent-encoded slashes on wildcar
 
     ok_req := http.build_http_request(bytes.from_string_utf8("GET /files/public/ok.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
     assert_eq(app.serve(ok_req).status, 200)
+
+test "route-level isolation returns 500 to middleware and runs post-next cleanup":
+    inflight := AtomicInt(0)
+    seen_status := AtomicInt(0)
+    group_seen := AtomicInt(0)
+    tracking_mw := fn(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
+        inflight.fetch_add(1)
+        resp := next(req)
+        seen_status.store(resp.status)
+        inflight.fetch_sub(1)
+        if resp.status == 500:
+            return resp.header("X-Caught-By", "middleware")
+        return resp
+    group_mw := fn(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
+        resp := next(req)
+        group_seen.store(resp.status)
+        return resp
+    mut zero := 0
+    trapping_route := fn(req: Request) -> http.HttpResponse:
+        x := 1 / zero
+        return http.text(200, x.to_string())
+
+    app := new().use_mw(access_log).use_mw(tracking_mw).group("/api", group_mw).get("/api/boom", trapping_route)
+    req := http.build_http_request(bytes.from_string_utf8("GET /api/boom HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    resp := app.serve(req)
+    assert_eq(resp.status, 500)
+    assert_eq(inflight.load(), 0)
+    assert_eq(seen_status.load(), 500)
+    assert_eq(group_seen.load(), 500)
+    assert_eq(resp.header_value("X-Caught-By"), "middleware")
+
+    # a buggy middleware itself is still isolated by observe
+    trapping_mw := fn(next: fn(Request) -> http.HttpResponse, req: Request) -> http.HttpResponse:
+        x := 1 / zero
+        return http.text(200, x.to_string())
+    app2 := new().use_mw(trapping_mw).get("/ok", fn(req: Request) => http.text(200, "ok"))
+    req2 := http.build_http_request(bytes.from_string_utf8("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    assert_eq(app2.serve(req2).status, 500)

@@ -3,8 +3,9 @@
 #
 #   curl -fsSL https://pithlang.org/install.sh | sh
 #
-# PITH_HOME     where to install (default: ~/.pith)
-# PITH_VERSION  a release tag such as v0.2.21 (default: the latest release)
+# PITH_HOME                where to install (default: ~/.pith)
+# PITH_VERSION             a release tag such as v0.2.21 (default: the latest release)
+# PITH_VERIFY_ATTESTATION  set to 1 to verify build provenance with gh (default: 0)
 set -eu
 
 say() { printf 'pith: %s\n' "$*"; }
@@ -78,6 +79,17 @@ main() {
     fi
     [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "checksum mismatch for $asset"
 
+    case "${PITH_VERIFY_ATTESTATION:-0}" in
+        1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss] | [Oo][Nn])
+            if ! command -v gh >/dev/null 2>&1; then
+                fail "PITH_VERIFY_ATTESTATION requires the GitHub CLI (gh); install it from https://cli.github.com/ and run again"
+            fi
+            say "verifying build provenance for $asset"
+            gh attestation verify "$tmp/$asset" -R "$repo" ||
+                fail "attestation verification failed for $asset"
+            ;;
+    esac
+
     # unpack directly into a staging dir inside PITH_HOME so each entry swap is
     # a same-filesystem rename rather than a cross-filesystem copy from /tmp
     mkdir -p "$home"
@@ -95,7 +107,7 @@ main() {
 
     # replace only what a release ships, so a PITH_HOME that holds other files
     # keeps them
-    for entry in bin lib std docs LICENSE README.md; do
+    for entry in bin lib std docs LICENSE README.md CHANGELOG.md; do
         [ -e "$stage/$entry" ] || continue
         rm -rf "${home:?}/$entry"
         mv "$stage/$entry" "$home/$entry"

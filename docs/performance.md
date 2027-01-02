@@ -145,6 +145,21 @@ export PATH="$PWD/$name/bin:$PATH"
 The LLVM backend is newer than the default one. If a program behaves differently
 with `--release`, that is a bug, and a report is welcome.
 
+### Debug info
+
+Add `-g` or `--debug` (or set `PITH_DEBUG_INFO=1`) on an LLVM build to include DWARF debug
+info for `gdb`, `lldb`, `addr2line`, and profilers while keeping Pith's runtime stack traces:
+
+```sh
+pith build --release -g app.pith
+PITH_LLVM_OPT=-O0 pith build --release -g app.pith   # unoptimized for stepping
+```
+
+Debug builds keep symbols at link time, run `dsymutil` on macOS before temporary objects are
+removed, and use a separate object-cache key from non-debug builds. Without `--release` (on the
+default Cranelift backend), `-g` keeps linker symbols without emitting DWARF. See
+[backend/llvm/README.md](../backend/llvm/README.md#debug-info) for details.
+
 ### Reusing parts of an earlier build
 
 A release build compiles a program in several parts. By default it keeps the compiled parts

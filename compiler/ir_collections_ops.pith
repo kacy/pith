@@ -2,24 +2,45 @@
 # & query loop emitters, and dotted-path traversal emitters.
 
 from ast import get_node, Node
+from checker import c_get_expr_type
 from ir_builder import ir_emit, ir_load_slot, ir_reg, ir_label, ir_zero_reg, ir_zero_slot
 from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_map_call, ir_set_call
 from ir_state import ir_map_value_types
 from ir_primitives import ir_emit_callc_text_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg
+from ir_types import ir_is_int_primitive_name, ir_is_word_key_tid, ir_unboxed_enum_hint
 
 # ===========================================================================
 # Collection literal, indexing, upsert, and for-loop dispatch names
 # ===========================================================================
 
-# true when a map literal's first entry uses an integer literal key.
+# true when a map literal's first entry uses a word-stored key (int/sized int, Bool, or unit enum).
 pub fn ir_map_uses_int_keys(node: Node) -> Bool:
     if node.children.len() == 0:
         return false
     first_entry := get_node(node.children[0])
     if first_entry.kind != "entry" or first_entry.children.len() == 0:
         return false
-    key_node := get_node(first_entry.children[0])
-    return key_node.kind == "int_lit" or key_node.kind == "int"
+    key_idx := first_entry.children[0]
+    if ir_is_word_key_tid(c_get_expr_type(key_idx)):
+        return true
+    key_node := get_node(key_idx)
+    if key_node.kind == "int_lit" or key_node.kind == "int" or key_node.kind == "integer" or key_node.kind == "bool_lit" or key_node.kind == "bool":
+        return true
+    if key_node.kind == "unary" and key_node.value == "-" and key_node.children.len() > 0:
+        inner := get_node(key_node.children[0])
+        if inner.kind == "int_lit" or inner.kind == "int" or inner.kind == "integer":
+            return true
+    if key_node.kind == "call" and key_node.children.len() > 0:
+        callee := get_node(key_node.children[0])
+        if callee.kind == "ident" and ir_is_int_primitive_name(callee.value):
+            return true
+    if key_node.kind == "field_access" and key_node.children.len() > 0:
+        recv := get_node(key_node.children[0])
+        if recv.kind == "ident" and ir_unboxed_enum_hint(recv.value):
+            return true
+        if recv.kind == "field_access" and ir_unboxed_enum_hint(recv.value):
+            return true
+    return false
 
 # runtime constructor for a set literal. a set of Bytes starts like one of Strings.
 pub fn ir_set_new_name(literal_type: String) -> String:

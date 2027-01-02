@@ -1,6 +1,9 @@
-# std.debug - runtime stack trace and process memory helpers
-#   backtrace() -> String              Return the caller's current call stack trace
-#   last_error_backtrace() -> String   Return the trace captured by the last trapped isolate_call
+# std.debug - runtime stack trace, process memory, and allocation-site helpers
+#   backtrace() -> String                     Return the caller's current call stack trace
+#   last_error_backtrace() -> String          Return the trace captured by the last trapped isolate_call
+#   memory_stats() -> MemoryStats             Return process RSS and virtual memory in bytes
+#   runtime_memory_stats() -> RuntimeMemoryStats  Return OS memory plus runtime and cycle-GC counters
+#   alloc_sites_report(limit = 20) -> String  Return top sampled allocation sites when PITH_ALLOC_SITES is set
 
 import std.c as c
 
@@ -17,11 +20,83 @@ pub fn last_error_backtrace() -> String:
 
 extern "pith":
     fn pith_process_memory_stats(out_rss: Pointer, out_virt: Pointer) -> Int
+    fn pith_runtime_memory_counters(out: Pointer, len: Int) -> Int
+    fn pith_alloc_sites_snapshot_text(limit: Int) -> String
+
+RUNTIME_COUNTER_SLOTS := 17
 
 # Snapshot of process memory usage reported by the operating system.
 pub struct MemoryStats:
     pub rss_bytes: Int
     pub virt_bytes: Int
+
+# Snapshot of OS process memory plus runtime allocation and cycle-GC counters.
+# Allocation counters stay zero unless `PITH_PERF_STATS=1` is set at startup;
+# cycle-GC counters stay zero unless `PITH_CYCLE_GC=1` is set.
+pub struct RuntimeMemoryStats:
+    pub rss_bytes: Int
+    pub virt_bytes: Int
+    pub perf_stats_enabled: Bool
+    pub cycle_gc_enabled: Bool
+    pub struct_allocs: Int
+    pub struct_frees: Int
+    pub cstring_allocs: Int
+    pub cstring_frees: Int
+    pub list_allocs: Int
+    pub list_frees: Int
+    pub bytes_allocs: Int
+    pub bytes_frees: Int
+    pub bytes_allocated: Int
+    pub channel_allocs: Int
+    pub channel_frees: Int
+    pub cycle_collections: Int
+    pub cycle_whites_freed: Int
+    pub cycle_suspects_buffered: Int
+    pub cycle_suspects_overflowed: Int
+
+impl RuntimeMemoryStats:
+    # Estimated live heap structs (`struct_allocs - struct_frees`, clamped at 0).
+    pub fn live_structs() -> Int:
+        return max(self.struct_allocs - self.struct_frees, 0)
+
+    # Estimated live heap strings (`cstring_allocs - cstring_frees`, clamped at 0).
+    pub fn live_strings() -> Int:
+        return max(self.cstring_allocs - self.cstring_frees, 0)
+
+    # Estimated live lists (`list_allocs - list_frees`, clamped at 0).
+    pub fn live_lists() -> Int:
+        return max(self.list_allocs - self.list_frees, 0)
+
+    # Estimated live Bytes buffers (`bytes_allocs - bytes_frees`, clamped at 0).
+    pub fn live_bytes() -> Int:
+        return max(self.bytes_allocs - self.bytes_frees, 0)
+
+    # Estimated live channels (`channel_allocs - channel_frees`, clamped at 0).
+    pub fn live_channels() -> Int:
+        return max(self.channel_allocs - self.channel_frees, 0)
+
+fn empty_runtime_memory_stats(rss_bytes: Int, virt_bytes: Int) -> RuntimeMemoryStats:
+    return RuntimeMemoryStats(
+        rss_bytes: rss_bytes,
+        virt_bytes: virt_bytes,
+        perf_stats_enabled: false,
+        cycle_gc_enabled: false,
+        struct_allocs: 0,
+        struct_frees: 0,
+        cstring_allocs: 0,
+        cstring_frees: 0,
+        list_allocs: 0,
+        list_frees: 0,
+        bytes_allocs: 0,
+        bytes_frees: 0,
+        bytes_allocated: 0,
+        channel_allocs: 0,
+        channel_frees: 0,
+        cycle_collections: 0,
+        cycle_whites_freed: 0,
+        cycle_suspects_buffered: 0,
+        cycle_suspects_overflowed: 0,
+    )
 
 # Return current process resident set size and virtual memory size in bytes.
 pub fn memory_stats() -> MemoryStats:
@@ -34,6 +109,45 @@ pub fn memory_stats() -> MemoryStats:
         rss := ptr.load[Int](0)
         virt := ptr.load[Int](8)
         return MemoryStats(rss_bytes: rss, virt_bytes: virt)
+
+# Return a snapshot of OS process memory and runtime allocation and cycle-GC
+# counters. Reads relaxed atomics without taking runtime locks.
+pub fn runtime_memory_stats() -> RuntimeMemoryStats:
+    mem := memory_stats()
+    buf := c.buffer(RUNTIME_COUNTER_SLOTS * 8) catch:
+        return empty_runtime_memory_stats(mem.rss_bytes, mem.virt_bytes)
+    ptr := buf.pointer()
+    written := unsafe pith_runtime_memory_counters(ptr, RUNTIME_COUNTER_SLOTS)
+    if written < RUNTIME_COUNTER_SLOTS:
+        return empty_runtime_memory_stats(mem.rss_bytes, mem.virt_bytes)
+    unsafe:
+        return RuntimeMemoryStats(
+            rss_bytes: mem.rss_bytes,
+            virt_bytes: mem.virt_bytes,
+            perf_stats_enabled: ptr.load[Int](0) != 0,
+            cycle_gc_enabled: ptr.load[Int](8) != 0,
+            struct_allocs: ptr.load[Int](16),
+            struct_frees: ptr.load[Int](24),
+            cstring_allocs: ptr.load[Int](32),
+            cstring_frees: ptr.load[Int](40),
+            list_allocs: ptr.load[Int](48),
+            list_frees: ptr.load[Int](56),
+            bytes_allocs: ptr.load[Int](64),
+            bytes_frees: ptr.load[Int](72),
+            bytes_allocated: ptr.load[Int](80),
+            channel_allocs: ptr.load[Int](88),
+            channel_frees: ptr.load[Int](96),
+            cycle_collections: ptr.load[Int](104),
+            cycle_whites_freed: ptr.load[Int](112),
+            cycle_suspects_buffered: ptr.load[Int](120),
+            cycle_suspects_overflowed: ptr.load[Int](128),
+        )
+
+# Return a multiline report of the top sampled allocation sites sorted by
+# descending count, or `""` when `PITH_ALLOC_SITES` is unset or no samples
+# have been recorded. `limit` is clamped to `1..=200`.
+pub fn alloc_sites_report(limit: Int = 20) -> String:
+    return unsafe pith_alloc_sites_snapshot_text(limit)
 
 test "memory_stats reports positive rss and virtual memory":
     stats := memory_stats()
@@ -50,3 +164,75 @@ test "memory_stats remains valid after allocating a multi-megabyte buffer":
     assert_eq(buf.len(), 4 * 1024 * 1024)
     assert(after.rss_bytes > 0)
     assert(after.virt_bytes >= after.rss_bytes)
+
+test "runtime_memory_stats live helpers clamp negative differences to zero":
+    stats := RuntimeMemoryStats(
+        rss_bytes: 4096,
+        virt_bytes: 8192,
+        perf_stats_enabled: true,
+        cycle_gc_enabled: false,
+        struct_allocs: 10,
+        struct_frees: 4,
+        cstring_allocs: 3,
+        cstring_frees: 7,
+        list_allocs: 5,
+        list_frees: 5,
+        bytes_allocs: 8,
+        bytes_frees: 2,
+        bytes_allocated: 1024,
+        channel_allocs: 1,
+        channel_frees: 3,
+        cycle_collections: 0,
+        cycle_whites_freed: 0,
+        cycle_suspects_buffered: 0,
+        cycle_suspects_overflowed: 0,
+    )
+    assert_eq(stats.live_structs(), 6)
+    assert_eq(stats.live_strings(), 0)
+    assert_eq(stats.live_lists(), 0)
+    assert_eq(stats.live_bytes(), 6)
+    assert_eq(stats.live_channels(), 0)
+
+test "runtime_memory_stats reports OS memory and matches startup switches":
+    stats := runtime_memory_stats()
+    assert(stats.rss_bytes > 0)
+    assert(stats.virt_bytes >= stats.rss_bytes)
+    assert(stats.live_structs() >= 0)
+    assert(stats.live_strings() >= 0)
+    assert(stats.live_lists() >= 0)
+    assert(stats.live_bytes() >= 0)
+    assert(stats.live_channels() >= 0)
+    if stats.perf_stats_enabled:
+        s := "alloc-".repeat(8)
+        xs := [1, 2, 3]
+        assert_eq(s.len(), 48)
+        assert_eq(xs.len(), 3)
+        after := runtime_memory_stats()
+        assert(after.struct_allocs > 0 or after.cstring_allocs > 0)
+        assert(after.list_allocs > 0)
+    else:
+        assert_eq(stats.struct_allocs, 0)
+        assert_eq(stats.cstring_allocs, 0)
+        assert_eq(stats.list_allocs, 0)
+        assert_eq(stats.bytes_allocs, 0)
+        assert_eq(stats.channel_allocs, 0)
+    if not stats.cycle_gc_enabled:
+        assert_eq(stats.cycle_collections, 0)
+        assert_eq(stats.cycle_whites_freed, 0)
+        assert_eq(stats.cycle_suspects_buffered, 0)
+        assert_eq(stats.cycle_suspects_overflowed, 0)
+
+test "alloc_sites_report returns empty when unset and a report when armed":
+    armed := env_opt("PITH_ALLOC_SITES").unwrap_or("")
+    if armed == "" or armed == "0":
+        assert_eq(alloc_sites_report(), "")
+        assert_eq(alloc_sites_report(0), "")
+        assert_eq(alloc_sites_report(500), "")
+    else:
+        # Allocate a few strings and lists so at least one sample is present.
+        mut kept: List[String] := []
+        for i in 0..32:
+            kept.push("site-" + i.to_string())
+        assert_eq(kept.len(), 32)
+        report := alloc_sites_report(5)
+        assert(report.contains("pith allocation sites"))

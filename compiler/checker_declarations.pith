@@ -15,7 +15,7 @@ from checker_tables import register_struct_decl_module, register_impl_member_mod
 from checker_guards import register_struct_field_guard, register_struct_field_frozen, register_struct_field_weak, guard_of_value
 from checker_arrays import refuse_array, refuse_array_signature
 from checker_equality import types_structurally_equal
-from checker_diagnostics import report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix_at_name
+from checker_diagnostics import checker_set_current_node, checker_restore_current_node, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix_at_name
 from checker_interfaces import register_interface_declaration_name
 from checker_methods import register_method_signature, has_method_declaration, method_tid_key, register_method_owner, clear_method_owner, note_replaced_method
 from checker_state import program, walk
@@ -127,13 +127,13 @@ fn register_top_level_declarations(node_idx: Int):
         register_declaration(node_idx)
 
 fn register_declaration(node_idx: Int):
+    prev := checker_set_current_node(node_idx)
     node := get_node(node_idx)
     if node.kind == "threadlocal":
         # a threadlocal global is an ordinary module global to the checker; the
         # wrapper is only a storage marker the emitter reads.
         register_declaration(node.children[0])
-        return
-    if node.kind == "fn_decl":
+    elif node.kind == "fn_decl":
         register_function_declaration(node_idx, node)
     elif node.kind == "struct_decl":
         register_struct_declaration(node_idx, node)
@@ -146,9 +146,7 @@ fn register_declaration(node_idx: Int):
     elif node.kind == "type_alias":
         if not refuse_builtin_type_name(node_idx, "a type alias"):
             settle_waiting_alias(node.value)
-    elif node.kind == "test_decl":
-        # no names to register
-        return
+    checker_restore_current_node(prev)
 
 # report a type of the program that has the name of a builtin one. every module looks builtin
 # types up by name, so they would all get the program's type.
@@ -189,13 +187,17 @@ fn resolve_signature_types(node: Node) -> Int:
         cn := get_node(child)
         if cn.kind == "param":
             if cn.children.len() > 0:
+                prev := checker_set_current_node(cn.children[0])
                 ptid := resolve_type_implementation(cn.children[0])
+                checker_restore_current_node(prev)
                 params.push(ptid)
             else:
-                report_error("E230", "parameter requires a type annotation")
+                report_error_at(child, "E230", "parameter requires a type annotation")
                 params.push(TID_ERR)
         elif cn.kind == "returns":
+            prev := checker_set_current_node(cn.children[0])
             ret = resolve_type_implementation(cn.children[0])
+            checker_restore_current_node(prev)
     return add_type_info(ti_function(params, ret))
 
 # whether the function is declared with a `holding` clause.
@@ -256,6 +258,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "field":
+            prev_field := checker_set_current_node(child)
             fname := binding_name(cn.value)
             is_pub := cn.value.contains(" pub")
             is_mut := cn.value.contains(" mut")
@@ -270,7 +273,9 @@ fn register_struct_declaration(node_idx: Int, node: Node):
             if cn.children.len() > 0:
                 before := walk.resolving_c_types
                 walk.resolving_c_types = extern_library(node) != ""
+                prev_type := checker_set_current_node(cn.children[0])
                 ftid := resolve_type_implementation(cn.children[0])
+                checker_restore_current_node(prev_type)
                 walk.resolving_c_types = before
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
@@ -283,6 +288,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                 field_types.push(TID_ERR)
             field_pub.push(is_pub)
             field_mut.push(is_mut)
+            checker_restore_current_node(prev_field)
     set_type_info(tid, ti_struct(base_name, field_names, field_types, field_pub, field_mut))
 
 # a generic struct's field default is one expression shared by every
@@ -343,7 +349,9 @@ fn register_enum_declaration(node_idx: Int, node: Node):
             variant_names.push(cn.value)
             mut vtypes: List[Int] := []
             for vc in cn.children:
+                prev_vc := checker_set_current_node(vc)
                 vtypes.push(resolve_type_implementation(vc))
+                checker_restore_current_node(prev_vc)
                 refuse_array(vc, vtypes[vtypes.len() - 1], "the payload of a variant")
             variant_types.push(vtypes)
     tid := declared_type_id(node_idx, ti_enum(base_name, variant_names, variant_types))
@@ -476,14 +484,21 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         if second_node.kind == "for_type":
             # impl Interface for Type:
             interface_name = get_type_node_name(first_type_node)
-            target_type_node = get_node(second_node.children[0])
+            target_idx := second_node.children[0]
+            target_type_node = get_node(target_idx)
+            prev_target := checker_set_current_node(target_idx)
             concrete_name = resolve_impl_target_base(target_type_node, true)
+            checker_restore_current_node(prev_target)
             method_start = 2
             iface_base = iface_type_base_name(first_type_node)
         else:
+            prev_target := checker_set_current_node(node.children[0])
             concrete_name = resolve_impl_target_base(first_type_node, true)
+            checker_restore_current_node(prev_target)
     else:
+        prev_target := checker_set_current_node(node.children[0])
         concrete_name = resolve_impl_target_base(first_type_node, true)
+        checker_restore_current_node(prev_target)
 
     if concrete_name == "":
         return
@@ -522,7 +537,9 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "assoc_type_bind":
+            prev_at := checker_set_current_node(cn.children[0])
             bound_tid := resolve_type_implementation(cn.children[0])
+            checker_restore_current_node(prev_at)
             refuse_array(cn.children[0], bound_tid, "an associated type")
             walk.active_assoc_bindings.insert(cn.value, bound_tid)
             program.assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
@@ -544,10 +561,12 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             method_node_idx = cn.children[0]
             cn = get_node(method_node_idx)
         if cn.kind == "fn_decl":
+            prev_method := checker_set_current_node(method_node_idx)
             method_params := suppress_method_type_params(concrete_name, cn)
             register_method_declaration(concrete_name, method_node_idx, cn, if interface_name != "": "interface" else: "plain")
             release_method_type_params(method_params)
             register_impl_member_module(method_node_idx, walk.current_checker_module_path)
+            checker_restore_current_node(prev_method)
     walk.active_assoc_bindings = {}
 
     # clear the suppression for the next impl block

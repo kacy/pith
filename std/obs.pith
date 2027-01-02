@@ -18,6 +18,7 @@
 import std.env as env
 import std.metrics as metrics
 import std.otlp as otlp
+import std.prometheus as prometheus
 # aliased to `lifecycle` because this module already has a `shutdown` of its own
 # — obs.shutdown() stops the exporter, std.shutdown coordinates the process.
 import std.shutdown as lifecycle
@@ -82,6 +83,7 @@ fn flush_spans(dest: otlp.Target):
 
 # flush the current metric snapshot to the collector, best effort.
 fn flush_metrics(dest: otlp.Target):
+    prometheus.record_runtime_metrics()
     otlp.export_metrics(dest, metrics.snapshot()) catch false
 
 # sleep out one tick, returning early once the exporter should stop — either
@@ -286,13 +288,25 @@ test "the header parser splits k=v pairs, trims, and skips junk":
     assert_eq(parsed[3], "acme")
     assert_eq(parse_headers("").len(), 0)
 
+fn accept_rejecting_collector(listener: Int):
+    while true:
+        fd := tcp_accept(listener) catch -1
+        if fd < 0:
+            return
+        tcp_read(fd, 65536) catch ""
+        tcp_write(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch 0
+        tcp_close(fd)
+
 test "a graceful shutdown waits for the exporter's final export":
     lifecycle.reset()
+    listener := tcp_listen("127.0.0.1", 19471)!
+    defer tcp_close(listener)
+    spawn accept_rejecting_collector(listener)
     no_headers: List[String] := []
-    # port 1 refuses instantly, so the two final POSTs fail fast and the test
-    # measures the flush accounting rather than a network timeout. the export
-    # is best effort by design — a collector being down must not wedge a drain.
-    start("svc", "1.0.0", "instance-1", "http://127.0.0.1:1", otlp.PROTOCOL_HTTP, no_headers, 500, "", 60000, 5000, "parentbased_always_on", 1.0)
+    # the collector returns a non-retryable 400 so the final metric POST fails
+    # fast instead of waiting through transport retry backoff. the export is
+    # best effort by design: a rejecting collector must not wedge a drain.
+    start("svc", "1.0.0", "instance-1", "http://127.0.0.1:19471", otlp.PROTOCOL_HTTP, no_headers, 500, "", 60000, 5000, "parentbased_always_on", 1.0)
     assert(active())
     # the exporter registered itself as shutdown work, so a drain now waits.
     assert_eq(lifecycle.flushes_pending(), 1)
@@ -322,3 +336,16 @@ test "the header parser drops an entry with an empty key":
     assert_eq(parsed.len(), 2)
     assert_eq(parsed[0], "good")
     assert_eq(parsed[1], "value")
+
+test "flush_metrics records runtime process memory gauges before exporting":
+    metrics.reset()
+    listener := tcp_listen("127.0.0.1", 19472)!
+    defer tcp_close(listener)
+    spawn accept_rejecting_collector(listener)
+    no_headers: List[String] := []
+    dest := otlp.target_with_resource("svc", "1.0.0", "instance-1", "http://127.0.0.1:19472", otlp.PROTOCOL_HTTP).with_headers(no_headers).with_timeout(500)
+    flush_metrics(dest)
+    rss := metrics.gauge("process_resident_memory_bytes").value()
+    virt := metrics.gauge("process_virtual_memory_bytes").value()
+    assert(rss > 0.0)
+    assert(virt >= rss)

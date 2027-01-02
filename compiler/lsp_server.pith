@@ -89,7 +89,7 @@ fn handle_initialize(m: Message):
     set_position_encoding(mode)
     caps := json.make_object()
     json.object_set(caps, "positionEncoding", json.make_string(mode))
-    json.object_set(caps, "textDocumentSync", json.make_int(1))
+    json.object_set(caps, "textDocumentSync", json.make_int(2))
     json.object_set(caps, "hoverProvider", json.make_bool(true))
     json.object_set(caps, "documentSymbolProvider", json.make_bool(true))
     json.object_set(caps, "documentFormattingProvider", json.make_bool(true))
@@ -266,11 +266,12 @@ mut syntax_pending: List[String] := []
 
 # a document changed. the fast lane parses it alone and publishes any
 # parse errors long before the closure check that follows can answer,
-# but it fires once per batch of input rather than once per frame: with
-# full-document sync only the newest text matters, so a burst of
-# keystrokes on one file parses once while distinct files in the same
-# batch are all kept. under PITH_LSP_NO_DEBOUNCE both lanes run inline,
-# in order, so the transcript tests see the same sequence a client would.
+# but it fires once per batch of input rather than once per frame: each
+# didChange applies its edits in order to the open buffer immediately,
+# so a burst of keystrokes on one file parses only the final text while
+# distinct files in the same batch are all kept. under PITH_LSP_NO_DEBOUNCE
+# both lanes run inline, in order, so the transcript tests see the same
+# sequence a client would.
 fn note_changed(uri: String):
     if no_debounce:
         write_bodies(syntax_diagnostics(uri))
@@ -313,16 +314,17 @@ fn handle_did_change(params: Int):
     changes := json.object_get(params, "contentChanges")
     if changes < 0 or json.type_of(changes) != "array" or json.array_len(changes) == 0:
         return
-    # the server asks for full sync, so each change normally carries the
-    # whole new text. a change with a range is spliced in instead, in
-    # order, through the same position conversion every handler uses.
+    # the server advertises incremental sync (textDocumentSync: 2), so each
+    # change carrying a range is spliced in order through the negotiated
+    # position encoding, and a change without a range replaces the whole text
+    # as a full-document fallback.
     mut text := document_text(uri)
     mut i := 0
     while i < json.array_len(changes):
         change := json.array_get(changes, i)
         new_text := json.object_get_string_or(change, "text", "")
         range := json.object_get(change, "range")
-        if range >= 0:
+        if range >= 0 and json.type_of(range) == "object":
             start := params_position_at(range, "start")
             end := params_position_at(range, "end")
             text = apply_ranged_change(text, start.line, start.character, end.line, end.character, new_text, get_position_encoding())

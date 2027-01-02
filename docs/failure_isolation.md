@@ -81,47 +81,51 @@ An index or key error inside a `T!` function is an ordinary failure, so you can
 
 ## What still ends the process
 
-- **A task you started.** That includes one a handler spawned. Only the handler call
-  itself is covered.
-- **`main`**, outside the server.
+- **`main` and unisolated tasks.** Tasks spawned from `main` or from another unisolated task still exit with status 1 on a runtime error.
 - **A stack overflow**, anywhere.
 - **Running out of memory** in an ordinary allocation.
 - **A bug in Pith itself**, such as an invalid handle. Carrying on wouldn't be safe.
+
+Tasks spawned from inside an isolated handler (or inside `isolate_call`), including grandchildren and `std.concurrent.Group` work, inherit isolation. Awaiting a trapped child task re-raises its error and stack trace in the caller so the handler fails with `500` or `INTERNAL`. A detached or unawaited child task that traps logs its error and stack trace to stderr once and exits its task without stopping the server. `std.concurrent.Group` also isolates each unit of work so a trap releases its concurrency slot, cancels sibling tasks, and returns an error from `group.wait()`.
 
 Run your server under something that restarts it.
 
 ## What's left behind
 
-The failed handler is abandoned where it stood. Nothing in it runs again.
+The failed handler is abandoned where it stood. Nothing in its skipped frames runs again.
 
 - **Memory leaks.** Whatever the handler was holding is never freed: the strings,
   lists and structs it had built so far. That's a fixed amount each time, but a
   handler that crashes on every request leaks on every request.
-- **`defer` doesn't run.** Files, transactions and temporary directories stay as they
-  were.
-- **A transaction or prepared statement keeps its database connection.** With
-  `pool=8`, eight crashes inside a transaction use up the pool. Queries then wait 30
-  seconds and fail, until you restart the server.
+- **`defer` doesn't run.** Files, temporary directories and custom resources stay as
+  they were.
+- **Database transactions and prepared statements return their pool slots.** `std.db.postgres`
+  and `std.db.mysql` register cleanup hooks on the active isolation frame when they pin a
+  connection for `Tx` or `Stmt`. When a handler traps, those hooks run in reverse order
+  (after mutexes are unlocked), close the pinned socket so the database rolls back the open
+  transaction, and return the slot to the pool immediately.
 - **Locks are released.** Any mutex the handler still held is unlocked. The data
   behind it might be half updated.
-- **Permits and counts aren't given back.** A `Semaphore` place, a `WaitGroup` count or
-  a channel stays the way the handler left it.
+- **Raw permits and counts aren't given back.** A `Semaphore` place (outside
+  `std.concurrent.Group`, which releases its slot around each unit), a `WaitGroup`
+  count or a channel stays the way the handler left it.
 
 **Important:** don't lean on this. Check the input, use `.get(i)` where a value might be
 missing, and return a `400` or `404` yourself.
 
 ## Middleware
 
-Your middleware stops along with the handler. Nothing after its `next(req)` call runs,
-which has a few effects:
+`std.web` isolates each route handler at the bottom of the middleware chain. When a route
+handler traps, the error is logged to stderr and turned into a `500` `HttpResponse` before
+returning through the middleware stack:
 
-- You can't replace the `500` page from a middleware.
-- `web.access_log` writes no line for the request. The error on stderr has the method
-  and path.
-- A middleware that counts requests in flight never counts that one back down.
-
-`std.web`'s own metrics and its `circuit` middleware handle a crash themselves. The
-request is counted as a `500`, and the circuit breaker sees a failure.
+- `web.access_log` writes a normal access-log line with status `500`.
+- Custom middleware and group middleware receive the `500` response, can inspect or
+  replace its body, and run any cleanup after `next(req)` (such as decrementing an
+  in-flight request counter).
+- `std.web`'s `observe` and `circuit` middleware also isolate their own `next(req)` calls,
+  so a trap inside a middleware itself still returns a `500`, updates metrics, and records
+  a circuit breaker failure.
 
 ## Contain a crash yourself
 

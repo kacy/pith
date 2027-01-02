@@ -6,13 +6,13 @@
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from ast import Node, reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes, copy_arena_prefix, restore_arena_prefix, set_arena_prefix_guard, arena_prefix_was_mutated
-from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot, dr_find_stdlib_root
+from ast import Node, reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes, copy_arena_prefix, restore_arena_prefix, set_arena_prefix_guard, arena_prefix_was_mutated, unwrap_pub
+from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot, dr_find_stdlib_root, is_std_file, set_parsed_ast_cache_enabled, clear_parsed_ast_cache, PrefixRanges, walk_stdlib_root, walk_keeps_std_tests, walk_read_texts, prefix_node_end, prefix_import_signature, take_prefix_ranges, shift_driver_suffix, apply_prefix_checkpoint_driver
 from checker import set_checker_module_path, set_checker_file_path, c_run_module, get_definition_of
 from checker_state import CheckerSnapshot, initialize_checker, restore_checker_snapshot, take_checker_snapshot
 from errors import Diagnostic, has_errors
 from sharing_lint import add_sharing_errors
-from type_names import TypeNamesSnapshot, separate_entry_types, separate_import_types, take_type_names_snapshot, restore_type_names_snapshot, type_name_in
+from type_names import TypeNamesSnapshot, separate_entry_types, separate_import_types, take_type_names_snapshot, restore_type_names_snapshot, type_name_in, written_name, module_of_type
 import std.os.path as paths
 import std.time as time
 
@@ -30,6 +30,8 @@ struct Timings:
     cache: String = "off"
     # copying the state of the driver and the checker into the cache or out of it
     snapshot_ms: Int = 0
+    # leading imported modules restored from a topological prefix checkpoint on a closure miss
+    prefix_hits: Int = 0
     # the files in the order in which they were checked, with the microseconds for each
     checked: List[(String, Int)]
 
@@ -40,7 +42,10 @@ mut parse_only_ms := 0
 pub fn last_timing_line() -> String:
     t := timings
     total := t.lex_ms + t.parse_ms + t.imports_ms + t.check_ms
-    return "total={total}ms lex={t.lex_ms}ms parse={t.parse_ms}ms imports={t.imports_ms}ms check={t.check_ms}ms modules={t.module_count} cache={t.cache} snapshot={t.snapshot_ms}ms"
+    base := "total={total}ms lex={t.lex_ms}ms parse={t.parse_ms}ms imports={t.imports_ms}ms check={t.check_ms}ms modules={t.module_count} cache={t.cache} snapshot={t.snapshot_ms}ms"
+    if t.prefix_hits > 0:
+        return base + " prefix={t.prefix_hits}"
+    return base
 
 # the times of the last run for each module, in microseconds: a line for what the imports took
 # altogether, an "import" line for each file that was read, and a "check" line for each module.
@@ -100,6 +105,25 @@ pub fn run_parse_only(path: String) -> List[Diagnostic]!:
 
 DEFAULT_CLOSURE_CACHE_ENTRIES := 8
 MAX_CLOSURE_CACHE_ENTRIES := 64
+MAX_PREFIX_CHECKPOINTS := 8
+
+# checked snapshot of a leading topological prefix `0..module_count` of import_roots.
+struct PrefixCheckpoint:
+    module_count: Int
+    stdlib_root: String
+    keeps_std_tests: Bool
+    module_paths: List[String]
+    module_files: List[String]
+    module_texts: List[String]
+    raw_import_roots: List[Int]
+    checked_import_roots: List[Int]
+    checked_ranges: PrefixRanges
+    raw_node_count: Int
+    checked_node_count: Int
+    prefix_import_sig: String
+    type_names_sig: String
+    prefix_nodes: List[Node]
+    checker: CheckerSnapshot
 
 # one cached import closure for an entry file.
 struct ClosureCacheEntry:
@@ -114,9 +138,11 @@ struct ClosureCacheEntry:
     driver: DriverSnapshot
     checker: CheckerSnapshot
     type_names: TypeNamesSnapshot
+    as_prefix: PrefixCheckpoint?
 
 # LRU list: index 0 is most recently used, last index is least recently used.
 mut closure_cache_entries: List[ClosureCacheEntry] := []
+mut prefix_checkpoints: List[PrefixCheckpoint] := []
 mut closure_cache_capacity := DEFAULT_CLOSURE_CACHE_ENTRIES
 mut next_closure_entry_id := 1
 # which cached entry's pristine import prefix currently occupies arena indices
@@ -135,6 +161,7 @@ pub fn enable_closure_cache():
         if parsed == 0:
             uses_closure_cache = false
             closure_cache_capacity = 0
+            set_parsed_ast_cache_enabled(false)
             clear_closure_cache()
             return
         if parsed > 0:
@@ -144,7 +171,9 @@ pub fn enable_closure_cache():
     else:
         closure_cache_capacity = DEFAULT_CLOSURE_CACHE_ENTRIES
     uses_closure_cache = true
+    set_parsed_ast_cache_enabled(true)
     trim_closure_cache()
+    trim_prefix_checkpoints()
 
 # adjust the maximum number of cached closures (evicting least-recently-used
 # entries immediately). passing <= 0 disables and clears the cache.
@@ -152,11 +181,14 @@ pub fn set_closure_cache_capacity(limit: Int):
     if limit <= 0:
         uses_closure_cache = false
         closure_cache_capacity = 0
+        set_parsed_ast_cache_enabled(false)
         clear_closure_cache()
         return
     closure_cache_capacity = min(limit, MAX_CLOSURE_CACHE_ENTRIES)
     uses_closure_cache = true
+    set_parsed_ast_cache_enabled(true)
     trim_closure_cache()
+    trim_prefix_checkpoints()
 
 # how many entry-file import closures are currently cached.
 pub fn closure_cache_size() -> Int:
@@ -165,6 +197,10 @@ pub fn closure_cache_size() -> Int:
 # cache outcome of the last pipeline run: "hit", "miss", or "off".
 pub fn last_cache_status() -> String:
     return timings.cache
+
+# how many leading imported modules were restored from a prefix checkpoint during the last run.
+pub fn last_prefix_hit_modules() -> Int:
+    return timings.prefix_hits
 
 # drop the cached closure for one entry path (for example on didClose).
 pub fn evict_closure_cache(path: String):
@@ -177,12 +213,96 @@ pub fn evict_closure_cache(path: String):
         set_arena_prefix_guard(0)
     closure_cache_entries.remove(idx)
 
-# forget every cached closure, so that subsequent runs read imports again.
+# forget every cached closure, prefix checkpoint, and parsed AST entry so subsequent runs read imports fresh.
 pub fn clear_closure_cache():
     closure_cache_entries.clear()
+    prefix_checkpoints.clear()
+    clear_parsed_ast_cache()
     active_arena_entry_id = -1
     active_arena_node_count = 0
     set_arena_prefix_guard(0)
+
+fn prefix_cache_capacity() -> Int:
+    if not uses_closure_cache or closure_cache_capacity <= 0:
+        return 0
+    return min(closure_cache_capacity, MAX_PREFIX_CHECKPOINTS)
+
+fn trim_prefix_checkpoints():
+    cap := prefix_cache_capacity()
+    while prefix_checkpoints.len() > cap:
+        _evicted := prefix_checkpoints.pop()
+
+fn put_prefix_checkpoint(cp: PrefixCheckpoint):
+    cap := prefix_cache_capacity()
+    if cap <= 0:
+        return
+    mut i := 0
+    while i < prefix_checkpoints.len():
+        existing := prefix_checkpoints[i]
+        if existing.module_count == cp.module_count and existing.stdlib_root == cp.stdlib_root and existing.keeps_std_tests == cp.keeps_std_tests and is_same_list(existing.module_files, cp.module_files):
+            prefix_checkpoints.remove(i)
+            break
+        i += 1
+    prefix_checkpoints.insert(0, cp)
+    trim_prefix_checkpoints()
+
+fn is_renamed_decl_kind(kind: String) -> Bool:
+    return kind == "fn_decl" or kind == "struct_decl" or kind == "enum_decl" or kind == "interface_decl" or kind == "type_alias"
+
+# deterministic signature of post-separate_import_types declaration names (and first owners
+# of any renamed declarations) across `import_roots[0..count]`. must be computed after
+# separate_import_types and before checking modifies any AST nodes.
+fn prefix_type_names_sig(import_roots: List[Int], count: Int) -> String:
+    mut parts: List[String] := []
+    mut i := 0
+    while i < count:
+        root := import_roots[i]
+        for child in get_node(root).children:
+            idx := unwrap_pub(child)
+            node := get_node(idx)
+            if not is_renamed_decl_kind(node.kind):
+                continue
+            val := node.value
+            orig := written_name(val)
+            if val != orig:
+                owner := module_of_type(orig).unwrap_or("")
+                parts.push("{i}:{node.kind}:{val}:{owner}")
+            else:
+                parts.push("{i}:{node.kind}:{val}")
+        i += 1
+    return parts.join("\n")
+
+fn prefix_checkpoint_matches(cp: PrefixCheckpoint, raw_roots: List[Int], mod_paths: List[String], mod_files: List[String], read_texts: Map[String, String], raw_ends: List[Int], stdlib_root: String, keeps_std_tests: Bool) -> Bool:
+    k := cp.module_count
+    if k <= 0 or k > raw_roots.len() or cp.raw_node_count <= 0:
+        return false
+    if cp.stdlib_root != stdlib_root or cp.keeps_std_tests != keeps_std_tests:
+        return false
+    if raw_ends[k - 1] != cp.raw_node_count:
+        return false
+    mut i := 0
+    while i < k:
+        if mod_paths[i] != cp.module_paths[i] or mod_files[i] != cp.module_files[i] or raw_roots[i] != cp.raw_import_roots[i]:
+            return false
+        if not read_texts.contains_key(mod_files[i]) or read_texts[mod_files[i]] != cp.module_texts[i]:
+            return false
+        i += 1
+    if prefix_import_signature(cp.module_files) != cp.prefix_import_sig:
+        return false
+    if prefix_type_names_sig(raw_roots, k) != cp.type_names_sig:
+        return false
+    return true
+
+fn compute_first_diff(old_cp: PrefixCheckpoint, raw_roots: List[Int], mod_paths: List[String], mod_files: List[String], read_texts: Map[String, String]) -> Int:
+    limit := min(old_cp.module_count, raw_roots.len())
+    mut i := 0
+    while i < limit:
+        if mod_paths[i] != old_cp.module_paths[i] or mod_files[i] != old_cp.module_files[i] or raw_roots[i] != old_cp.raw_import_roots[i]:
+            return i
+        if not read_texts.contains_key(mod_files[i]) or read_texts[mod_files[i]] != old_cp.module_texts[i]:
+            return i
+        i += 1
+    return limit
 
 fn find_cache_entry(path: String) -> Int:
     for entry, i in closure_cache_entries:
@@ -245,16 +365,23 @@ fn end_of_imports(started: Int, import_roots: List[Int]) -> Int:
     timings.module_count = import_roots.len() + 1
     return now
 
-# check the imported modules in the order of their imports, and note the time for each.
-fn check_import_roots(import_roots: List[Int]):
-    separate_import_types(import_roots, import_roots.map(fn(root: Int) => get_resolved_module_path(root)))
-    for imp_root in import_roots:
+# check a slice `start..end` of imported modules and note the time for each.
+fn check_import_range(import_roots: List[Int], start: Int, end: Int):
+    mut i := start
+    while i < end:
+        imp_root := import_roots[i]
         module_file := get_resolved_module_file(imp_root)
         set_checker_module_path(get_resolved_module_path(imp_root))
         set_checker_file_path(module_file)
         module_started := time.mono_nanos()
         c_run_module(imp_root)
         timings.checked.push((module_file, (time.mono_nanos() - module_started) / 1000))
+        i += 1
+
+# check the imported modules in the order of their imports, and note the time for each.
+fn check_import_roots(import_roots: List[Int]):
+    separate_import_types(import_roots, import_roots.map(fn(root: Int) => get_resolved_module_path(root)))
+    check_import_range(import_roots, 0, import_roots.len())
 
 # check the entry file at `root` after its imports, whose check began at `started`.
 fn check_entry(path: String, root: Int, import_roots: List[Int], started: Int, run_sharing: Bool) -> CheckOutcome:
@@ -321,44 +448,207 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
         return check_entry(path, restored.0, restored.1, end_of_imports(parsed, restored.1), true)
 
     # cache miss for `path`: remove only `path`'s stale entry so other open files
-    # stay cached in the LRU table.
+    # stay cached in the LRU table. keep a handle to the evicted entry briefly so
+    # we can compute the first changed module and reuse it as a prefix checkpoint
+    # when new imports were appended.
     positions := import_positions(root, imports)
     taken := take_nodes_from(kept)
+    mut old_entry: ClosureCacheEntry? := none
+    old_idx := find_cache_entry(path)
+    if old_idx >= 0:
+        old_entry = closure_cache_entries[old_idx]
     evict_closure_cache(path)
     active_arena_entry_id = -1
     active_arena_node_count = 0
     reset_arena()
     begin_driver(path, true)
-    import_roots := resolve_import_list(imports, positions, path)!
+    mut import_roots := resolve_import_list(imports, positions, path)!
     resolved := end_of_imports(parsed, import_roots)
     if driver_has_parse_errors():
         root = root + append_relocated_nodes(taken, kept)
         respell_imports(root, path)
         return CheckOutcome(true, false, get_driver_parse_diagnostics(), root, import_roots)
 
-    initialize_checker(path)
-    check_import_roots(import_roots)
-    # record the prefix boundary AFTER check_import_roots so any synthetic nodes
+    n := import_roots.len()
+    raw_roots := import_roots.copy()
+    mut raw_mod_paths: List[String] := []
+    mut raw_mod_files: List[String] := []
+    mut raw_ends: List[Int] := []
+    for imp_root, i in import_roots:
+        raw_mod_paths.push(get_resolved_module_path(imp_root))
+        raw_mod_files.push(get_resolved_module_file(imp_root))
+        raw_ends.push(prefix_node_end(i + 1))
+
+    # run type-name disambiguation on the full new closure first so any rename
+    # caused by a suffix module is reflected before checking prefix compatibility.
+    separate_import_types(import_roots, raw_mod_paths)
+
+    read_texts := walk_read_texts()
+    cur_stdlib := walk_stdlib_root()
+    cur_std_tests := walk_keeps_std_tests()
+
+    mut best_cp: PrefixCheckpoint? := none
+    mut best_cp_idx := -1
+    if n > 0:
+        for cp, i in prefix_checkpoints:
+            mut skip := false
+            if let cur = best_cp:
+                skip = cp.module_count <= cur.module_count
+            if not skip and prefix_checkpoint_matches(cp, raw_roots, raw_mod_paths, raw_mod_files, read_texts, raw_ends, cur_stdlib, cur_std_tests):
+                best_cp = cp
+                best_cp_idx = i
+        for entry in closure_cache_entries:
+            if let cp = entry.as_prefix:
+                mut skip := false
+                if let cur = best_cp:
+                    skip = cp.module_count <= cur.module_count
+                if not skip and prefix_checkpoint_matches(cp, raw_roots, raw_mod_paths, raw_mod_files, read_texts, raw_ends, cur_stdlib, cur_std_tests):
+                    best_cp = cp
+                    best_cp_idx = -1
+        if let old = old_entry:
+            if let cp = old.as_prefix:
+                mut skip := false
+                if let cur = best_cp:
+                    skip = cp.module_count <= cur.module_count
+                if not skip and prefix_checkpoint_matches(cp, raw_roots, raw_mod_paths, raw_mod_files, read_texts, raw_ends, cur_stdlib, cur_std_tests):
+                    best_cp = cp
+                    best_cp_idx = -1
+
+    mut k_hit := 0
+    if let cp = best_cp:
+        k_hit = cp.module_count
+    mut first_diff := -1
+    if let old = old_entry:
+        if let old_cp = old.as_prefix:
+            first_diff = compute_first_diff(old_cp, raw_roots, raw_mod_paths, raw_mod_files, read_texts)
+    mut std_k := 0
+    while std_k < n and is_std_file(raw_mod_files[std_k]):
+        std_k += 1
+    mut k_save := 0
+    if prefix_cache_capacity() > 0 and n >= 2:
+        if first_diff > k_hit and first_diff < n:
+            k_save = first_diff
+        elif std_k > k_hit and std_k < n and (std_k * 4 >= n or n < 8):
+            k_save = std_k
+        elif k_hit < n / 2:
+            k_save = n / 2
+
+    # record type-name signatures before c_run_module mutates any AST nodes.
+    mut save_type_sig := ""
+    if k_save > 0:
+        save_type_sig = prefix_type_names_sig(raw_roots, k_save)
+    mut full_type_sig := ""
+    if n > 0:
+        full_type_sig = prefix_type_names_sig(raw_roots, n)
+
+    mut snapshot_ms_total := 0
+    if let cp = best_cp:
+        restore_started := time.mono_millis()
+        if best_cp_idx > 0:
+            touched := prefix_checkpoints[best_cp_idx]
+            prefix_checkpoints.remove(best_cp_idx)
+            prefix_checkpoints.insert(0, touched)
+        suffix_nodes := take_nodes_from(cp.raw_node_count)
+        restore_arena_prefix(cp.prefix_nodes)
+        restore_checker_snapshot(cp.checker)
+        shift := append_relocated_nodes(suffix_nodes, cp.raw_node_count)
+        mut i := 0
+        while i < k_hit:
+            import_roots[i] = cp.checked_import_roots[i]
+            i += 1
+        mut j := k_hit
+        while j < n:
+            import_roots[j] = import_roots[j] + shift
+            j += 1
+        apply_prefix_checkpoint_driver(cp.raw_node_count, cp.checked_ranges, cp.checked_import_roots, cp.module_paths, cp.module_files, shift)
+        timings.prefix_hits = k_hit
+        snapshot_ms_total += time.mono_millis() - restore_started
+    else:
+        initialize_checker(path)
+
+    if k_save > k_hit and k_save < n and prefix_node_end(k_save) > 0:
+        cur_boundary := prefix_node_end(k_save)
+        tail_nodes := take_nodes_from(cur_boundary)
+        check_import_range(import_roots, k_hit, k_save)
+        cp_started := time.mono_millis()
+        save_checked_end := node_count()
+        save_files := raw_mod_files.slice(0, k_save)
+        mut save_texts: List[String] := []
+        for f in save_files:
+            save_texts.push(read_texts.get_default(f, ""))
+        new_cp := PrefixCheckpoint(
+            module_count: k_save,
+            stdlib_root: cur_stdlib,
+            keeps_std_tests: cur_std_tests,
+            module_paths: raw_mod_paths.slice(0, k_save),
+            module_files: save_files,
+            module_texts: save_texts,
+            raw_import_roots: raw_roots.slice(0, k_save),
+            checked_import_roots: import_roots.slice(0, k_save),
+            checked_ranges: take_prefix_ranges(k_save),
+            raw_node_count: raw_ends[k_save - 1],
+            checked_node_count: save_checked_end,
+            prefix_import_sig: prefix_import_signature(save_files),
+            type_names_sig: save_type_sig,
+            prefix_nodes: copy_arena_prefix(save_checked_end),
+            checker: take_checker_snapshot())
+        put_prefix_checkpoint(new_cp)
+        tail_shift := append_relocated_nodes(tail_nodes, cur_boundary)
+        mut j := k_save
+        while j < n:
+            import_roots[j] = import_roots[j] + tail_shift
+            j += 1
+        shift_driver_suffix(cur_boundary, tail_shift)
+        snapshot_ms_total += time.mono_millis() - cp_started
+        check_import_range(import_roots, k_save, n)
+    else:
+        check_import_range(import_roots, k_hit, n)
+
+    # record the prefix boundary AFTER checking all imports so any synthetic nodes
     # appended while checking imports (for example wrap_child on Array helpers)
     # live inside 0..imported_nodes and are preserved in the cached prefix.
     imported_nodes := node_count()
     snapshot_started := time.mono_millis()
+    saved_import_nodes := copy_arena_prefix(imported_nodes)
+    saved_checker := take_checker_snapshot()
+    mut entry_prefix: PrefixCheckpoint? := none
+    if n > 0 and raw_ends[n - 1] > 0:
+        mut full_texts: List[String] := []
+        for f in raw_mod_files:
+            full_texts.push(read_texts.get_default(f, ""))
+        entry_prefix = PrefixCheckpoint(
+            module_count: n,
+            stdlib_root: cur_stdlib,
+            keeps_std_tests: cur_std_tests,
+            module_paths: raw_mod_paths,
+            module_files: raw_mod_files,
+            module_texts: full_texts,
+            raw_import_roots: raw_roots,
+            checked_import_roots: import_roots.copy(),
+            checked_ranges: take_prefix_ranges(n),
+            raw_node_count: raw_ends[n - 1],
+            checked_node_count: imported_nodes,
+            prefix_import_sig: prefix_import_signature(raw_mod_files),
+            type_names_sig: full_type_sig,
+            prefix_nodes: saved_import_nodes,
+            checker: saved_checker)
     entry_id := next_closure_entry_id
     next_closure_entry_id += 1
     entry := ClosureCacheEntry(
         id: entry_id,
         entry_path: path,
         imports: imports,
-        import_nodes: copy_arena_prefix(imported_nodes),
+        import_nodes: saved_import_nodes,
         node_count: imported_nodes,
         import_roots: import_roots.copy(),
         driver: take_driver_snapshot(),
-        checker: take_checker_snapshot(),
-        type_names: take_type_names_snapshot())
+        checker: saved_checker,
+        type_names: take_type_names_snapshot(),
+        as_prefix: entry_prefix)
     put_cache_entry(entry)
     active_arena_entry_id = entry_id
     active_arena_node_count = imported_nodes
-    timings.snapshot_ms = time.mono_millis() - snapshot_started
+    timings.snapshot_ms = snapshot_ms_total + (time.mono_millis() - snapshot_started)
 
     root = root + append_relocated_nodes(taken, kept)
     respell_imports(root, path)
@@ -479,10 +769,10 @@ test "definition map links uses of a local back to its binding":
     assert_eq(pairs.len(), 3)
     # both uses of x on line 3 resolve to the line-2 binding, and the
     # use of y on line 4 resolves to the line-3 binding. a binding node
-    # sits at its last token's start, so "x := 41" lands on the 41
-    assert(pairs[0].starts_with("3:") and pairs[0].ends_with("-> 2:10"))
-    assert(pairs[1].starts_with("3:") and pairs[1].ends_with("-> 2:10"))
-    assert(pairs[2].starts_with("4:") and pairs[2].ends_with("-> 3:14"))
+    # sits at its opening token, so "x := 41" lands on x at col 5
+    assert(pairs[0].starts_with("3:") and pairs[0].ends_with("-> 2:5"))
+    assert(pairs[1].starts_with("3:") and pairs[1].ends_with("-> 2:5"))
+    assert(pairs[2].starts_with("4:") and pairs[2].ends_with("-> 3:5"))
     clear_source_overlays()
 
 test "definition map links a call to the function it names":
@@ -492,11 +782,10 @@ test "definition map links a call to the function it names":
     assert_eq(outcome.diags.len(), 0)
     pairs := definition_pairs()
     # the callee ident on line 5 resolves to the helper declaration; a
-    # declaration node carries the position of its last token, so the
-    # definition lands on line 2 (the end of helper's body)
+    # declaration node carries the position of its opening header token
     assert_eq(pairs.len(), 1)
     assert(pairs[0].starts_with("5:"))
-    assert(pairs[0].ends_with("-> 2:12"))
+    assert(pairs[0].ends_with("-> 1:1"))
     clear_source_overlays()
 
 test "definition map crosses modules through a qualified call":
@@ -513,8 +802,8 @@ test "definition map crosses modules through a qualified call":
     for use_idx, def_idx in defs:
         if file_for_node(def_idx) == "__overlay_dhelper.pith":
             assert_eq(file_for_node(use_idx), "__overlay_dmain.pith")
-            # the declaration node sits at its last token, line 2
-            assert_eq(get_node(def_idx).line, 2)
+            # the declaration node sits at its opening token, line 1
+            assert_eq(get_node(def_idx).line, 1)
             found = true
     assert(found)
     clear_source_overlays()
@@ -759,6 +1048,177 @@ test "multi-file closure cache preserves separate type names and synthetic array
     b2 := run_check_pipeline("__mtype_b.pith")!
     assert(b2.parse_ok and b2.import_ok and b2.diags.len() == 0)
     assert_eq(last_cache_status(), "hit")
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+fn format_diags_sig(diags: List[Diagnostic]) -> String:
+    mut parts: List[String] := []
+    for d in diags:
+        parts.push("{d.file}:{d.line}:{d.col}:{d.severity}:{d.code}:{d.message}")
+    return parts.sort().join("\n")
+
+test "prefix checkpoint reuses synthetic-node prefix on suffix edit and matches cold check":
+    base_src := "pub struct Item:\n    pub label: String\n\npub fn make_base() -> Item:\n    mut s := \"hi\"\n    s += \"!\"\n    xs: Array[Int, 3] := [1, 2, 3]\n    mut total := 0\n    for x in xs:\n        total += x\n    return Item(s + total.to_string())\n"
+    mid_v1 := "pub fn tag(n: Int) -> String:\n    return n.to_string()\n"
+    mid_v2 := "pub struct Item:\n    pub count: Int\n\npub fn tag(n: Int, extra: String) -> Item:\n    return Item(n + extra.len())\n"
+    main_src := "import __pfx_base\nimport __pfx_mid\n\nfn main():\n    a := __pfx_base.make_base()\n    b := __pfx_mid.tag(1)\n    print(a.label + b)\n"
+    set_source_overlay("__pfx_base.pith", base_src)
+    set_source_overlay("__pfx_mid.pith", mid_v1)
+    set_source_overlay("__pfx_main.pith", main_src)
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    r1 := run_check_pipeline("__pfx_main.pith")!
+    assert(r1.parse_ok and r1.import_ok and r1.diags.len() == 0)
+    assert_eq(last_cache_status(), "miss")
+
+    # edit suffix module: adds a colliding struct Item and changes tag's signature.
+    # prefix checkpoint for __pfx_base (including its synthetic += and Array nodes) must hit.
+    set_source_overlay("__pfx_mid.pith", mid_v2)
+    r2 := run_check_pipeline("__pfx_main.pith")!
+    assert(r2.parse_ok and r2.import_ok)
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(last_prefix_hit_modules(), 1)
+    assert_eq(file_for_node(r2.import_roots[0]), "__pfx_base.pith")
+    assert_eq(file_for_node(r2.import_roots[1]), "__pfx_mid.pith")
+    assert_eq(file_for_node(r2.root), "__pfx_main.pith")
+    warm_diags := format_diags_sig(r2.diags)
+    warm_defs := definition_pairs().join(",")
+    warm_base_t := type_name_in("__pfx_base", "Item")
+    warm_mid_t := type_name_in("__pfx_mid", "Item")
+
+    # compare against a completely cold run with no cache
+    clear_closure_cache()
+    cold := run_check_pipeline("__pfx_main.pith")!
+    assert_eq(warm_diags, format_diags_sig(cold.diags))
+    assert_eq(warm_defs, definition_pairs().join(","))
+    assert_eq(warm_base_t, type_name_in("__pfx_base", "Item"))
+    assert_eq(warm_mid_t, type_name_in("__pfx_mid", "Item"))
+    assert_eq(warm_base_t, "Item")
+    assert(warm_mid_t != "Item")
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "prefix checkpoint rejects reuse when a suffix function forces renaming a prefix type":
+    # in type_names.pith, user functions (turn 2, functions=true) are named before user
+    # types (turn 2, functions=false), so adding `pub fn Widget()` in the suffix renames
+    # the prefix's `pub struct Widget` to `Widget__in___pfx2_base`.
+    base_src := "pub struct Widget:\n    pub value: Int\n\npub fn make_widget(n: Int) -> Widget:\n    return Widget(n)\n"
+    mid_v1 := "pub fn helper() -> Int:\n    return 1\n"
+    mid_v2 := "pub fn Widget() -> Int:\n    return 2\n\npub fn helper() -> Int:\n    return Widget()\n"
+    main_src := "import __pfx2_base\nimport __pfx2_mid\n\nfn main():\n    w := __pfx2_base.make_widget(__pfx2_mid.helper())\n    print(w.value.to_string())\n"
+    set_source_overlay("__pfx2_base.pith", base_src)
+    set_source_overlay("__pfx2_mid.pith", mid_v1)
+    set_source_overlay("__pfx2_main.pith", main_src)
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    r1 := run_check_pipeline("__pfx2_main.pith")!
+    assert(r1.parse_ok and r1.import_ok and r1.diags.len() == 0)
+    assert_eq(type_name_in("__pfx2_base", "Widget"), "Widget")
+
+    set_source_overlay("__pfx2_mid.pith", mid_v2)
+    r2 := run_check_pipeline("__pfx2_main.pith")!
+    assert(r2.parse_ok and r2.import_ok and r2.diags.len() == 0)
+    # prefix must NOT be reused because __pfx2_base.Widget changed its disambiguated name
+    assert_eq(last_prefix_hit_modules(), 0)
+    warm_type := type_name_in("__pfx2_base", "Widget")
+    warm_defs := definition_pairs().join(",")
+    assert(warm_type != "Widget")
+
+    clear_closure_cache()
+    cold := run_check_pipeline("__pfx2_main.pith")!
+    assert(cold.parse_ok and cold.import_ok and cold.diags.len() == 0)
+    assert_eq(warm_type, type_name_in("__pfx2_base", "Widget"))
+    assert_eq(warm_defs, definition_pairs().join(","))
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "prefix checkpoint reuses prior full closure when a new import is appended":
+    set_source_overlay("__pfx3_a.pith", "pub fn one() -> Int:\n    return 1\n")
+    set_source_overlay("__pfx3_b.pith", "pub fn two() -> Int:\n    return 2\n")
+    set_source_overlay("__pfx3_main.pith", "import __pfx3_a\n\nfn main():\n    print(__pfx3_a.one().to_string())\n")
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    r1 := run_check_pipeline("__pfx3_main.pith")!
+    assert(r1.parse_ok and r1.import_ok and r1.diags.len() == 0)
+
+    set_source_overlay("__pfx3_main.pith", "import __pfx3_a\nimport __pfx3_b\n\nfn main():\n    print((__pfx3_a.one() + __pfx3_b.two()).to_string())\n")
+    r2 := run_check_pipeline("__pfx3_main.pith")!
+    assert(r2.parse_ok and r2.import_ok and r2.diags.len() == 0)
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(last_prefix_hit_modules(), 1)
+    assert_eq(file_for_node(r2.import_roots[0]), "__pfx3_a.pith")
+    assert_eq(file_for_node(r2.import_roots[1]), "__pfx3_b.pith")
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "prefix checkpoint rejects reuse when suffix adds a std import colliding with a prefix type":
+    # std modules are named in turn 1 before user modules in turn 2, so adding
+    # `import std.diagnostic` in the suffix renames the prefix user module's Diagnostic.
+    base_src := "pub struct Diagnostic:\n    pub note: String\n\npub fn make_diag() -> Diagnostic:\n    return Diagnostic(\"ok\")\n"
+    mid_v1 := "pub fn label() -> String:\n    return \"v1\"\n"
+    mid_v2 := "import std.diagnostic as diag\n\npub fn label() -> String:\n    d := diag.error(\"bad\")\n    return d.message\n"
+    main_src := "import __pfx4_base\nimport __pfx4_mid\n\nfn main():\n    d := __pfx4_base.make_diag()\n    print(d.note + __pfx4_mid.label())\n"
+    set_source_overlay("__pfx4_base.pith", base_src)
+    set_source_overlay("__pfx4_mid.pith", mid_v1)
+    set_source_overlay("__pfx4_main.pith", main_src)
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    r1 := run_check_pipeline("__pfx4_main.pith")!
+    assert(r1.parse_ok and r1.import_ok and r1.diags.len() == 0)
+    assert_eq(type_name_in("__pfx4_base", "Diagnostic"), "Diagnostic")
+
+    set_source_overlay("__pfx4_mid.pith", mid_v2)
+    r2 := run_check_pipeline("__pfx4_main.pith")!
+    assert(r2.parse_ok and r2.import_ok and r2.diags.len() == 0)
+    assert_eq(last_prefix_hit_modules(), 0)
+    warm_base_t := type_name_in("__pfx4_base", "Diagnostic")
+    warm_std_t := type_name_in("std.diagnostic", "Diagnostic")
+    warm_defs := definition_pairs().join(",")
+    assert(warm_base_t != "Diagnostic")
+    assert_eq(warm_std_t, "Diagnostic")
+
+    clear_closure_cache()
+    cold := run_check_pipeline("__pfx4_main.pith")!
+    assert(cold.parse_ok and cold.import_ok and cold.diags.len() == 0)
+    assert_eq(warm_base_t, type_name_in("__pfx4_base", "Diagnostic"))
+    assert_eq(warm_std_t, type_name_in("std.diagnostic", "Diagnostic"))
+    assert_eq(warm_defs, definition_pairs().join(","))
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "prefix checkpoint reuses leading std prefix across user suffix edits":
+    set_source_overlay("__pfx5_mid.pith", "pub fn greet(s: String) -> String:\n    return s\n")
+    set_source_overlay("__pfx5_main.pith", "import std.strings as strings\nimport __pfx5_mid\n\nfn main():\n    print(__pfx5_mid.greet(strings.is_blank(\"a\").to_string()))\n")
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    r1 := run_check_pipeline("__pfx5_main.pith")!
+    assert(r1.parse_ok and r1.import_ok and r1.diags.len() == 0)
+    std_count := r1.import_roots.len() - 1
+    assert(std_count >= 1)
+
+    # edit user module after std prefix: all leading std modules hit the prefix checkpoint
+    set_source_overlay("__pfx5_mid.pith", "pub fn greet(s: String, n: Int) -> String:\n    return s + n.to_string()\n")
+    r2 := run_check_pipeline("__pfx5_main.pith")!
+    assert(r2.parse_ok and r2.import_ok)
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(last_prefix_hit_modules(), std_count)
+    assert_eq(r2.diags.len(), 1)
+    assert_eq(r2.diags[0].code, "E207")
+    warm_sig := format_diags_sig(r2.diags)
+
+    clear_closure_cache()
+    cold := run_check_pipeline("__pfx5_main.pith")!
+    assert_eq(warm_sig, format_diags_sig(cold.diags))
 
     clear_closure_cache()
     clear_source_overlays()

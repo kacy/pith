@@ -1,0 +1,187 @@
+# End-to-end test for widened Map keys and Set elements (sized ints, Pointer, Bool, unit enums),
+# including inline-struct maps, generics, iteration, assert_eq, and display formatting.
+
+enum Color:
+    Red
+    Green
+    Blue
+
+struct Point:
+    pub x: Int
+    pub y: Int
+
+fn map_has_and_len[K, V](m: Map[K, V], key: K) -> (Bool, Int):
+    return (m.contains_key(key), m.len())
+
+fn set_has_and_len[T](s: Set[T], elem: T) -> (Bool, Int):
+    return (s.contains(elem), s.len())
+
+fn main():
+    # Sized signed and unsigned integer Map keys and Set elements
+    mut m_i8: Map[Int8, String] := {Int8(-128): "min", Int8(127): "max"}
+    m_i8[Int8(0)] = "zero"
+    assert_eq(m_i8[Int8(-128)], "min")
+    assert_eq(m_i8.get(Int8(127)).unwrap_or(""), "max")
+    assert_eq(m_i8.pop(Int8(0)).unwrap_or(""), "zero")
+    assert(not m_i8.contains_key(Int8(0)))
+    assert_eq("{m_i8}", "\{-128: min, 127: max}")
+
+    mut s_i16: Set[Int16] := {Int16(-32768), Int16(32767)}
+    s_i16.add(Int16(42))
+    assert(s_i16.contains(Int16(-32768)))
+    s_i16.remove(Int16(42))
+    assert_eq(s_i16, {Int16(32767), Int16(-32768)})
+
+    mut m_i32: Map[Int32, Int] := {}
+    m_i32.insert(Int32(-2147483648), 1)
+    m_i32.insert(Int32(2147483647), 2)
+    assert_eq(m_i32.take(Int32(2147483647)), 2)
+    assert_eq(m_i32.len(), 1)
+
+    mut s_i64: Set[Int64] := {}
+    s_i64.add(Int64(-9223372036854775807 - 1))
+    s_i64.add(Int64(9223372036854775807))
+    assert_eq(s_i64.len(), 2)
+    assert(s_i64.contains(Int64(-9223372036854775807 - 1)))
+
+    mut m_u8: Map[UInt8, String] := {UInt8(0): "zero", UInt8(255): "top"}
+    assert_eq(map_has_and_len(m_u8, UInt8(255)), (true, 2))
+    assert_eq("{m_u8}", "\{0: zero, 255: top}")
+
+    mut s_u16: Set[UInt16] := {UInt16(1), UInt16(65535)}
+    assert_eq(set_has_and_len(s_u16, UInt16(65535)), (true, 2))
+
+    mut m_u32: Map[UInt32, Int] := {UInt32(4294967295): 99}
+    assert_eq(m_u32[UInt32(4294967295)], 99)
+
+    mut m_u64: Map[UInt64, String] := {}
+    big_u64 := (-1).wrapping_uint64()
+    mid_u64 := UInt64(9223372036854775807) + UInt64(1)
+    m_u64.insert(big_u64, "max")
+    m_u64.insert(mid_u64, "mid")
+    m_u64.insert(UInt64(1), "one")
+    assert_eq(m_u64[big_u64], "max")
+    assert_eq(map_has_and_len(m_u64, mid_u64), (true, 3))
+    assert_eq("{m_u64}", "\{1: one, 9223372036854775808: mid, 18446744073709551615: max}")
+
+    mut s_u64: Set[UInt64] := {big_u64, UInt64(0)}
+    assert(s_u64.contains(big_u64))
+    assert_eq("{s_u64}", "[0, 18446744073709551615]")
+
+    big_u := (-1).wrapping_uint()
+    mut m_u: Map[UInt, Int] := {big_u: 7, UInt(2): 3}
+    mut m_u_other: Map[UInt, Int] := {}
+    m_u_other[UInt(2)] = 3
+    m_u_other[big_u] = 7
+    assert_eq(m_u, m_u_other)
+
+    mut s_ptr: Set[Pointer] := {}
+    s_ptr.add(Pointer(0))
+    s_ptr.add(Pointer(16))
+    assert(s_ptr.contains(Pointer(16)))
+    assert_eq(s_ptr.len(), 2)
+
+    # Bool as Map key and Set element
+    mut m_bool: Map[Bool, String] := {true: "yes", false: "no"}
+    assert_eq(m_bool[true], "yes")
+    assert_eq(m_bool.get(false).unwrap_or(""), "no")
+    assert_eq(map_has_and_len(m_bool, true), (true, 2))
+    assert_eq("{m_bool}", "\{false: no, true: yes}")
+    mut m_bool2: Map[Bool, String] := {}
+    m_bool2[false] = "no"
+    m_bool2[true] = "yes"
+    assert_eq(m_bool, m_bool2)
+    mut bool_vals := 0
+    for k, v in m_bool:
+        if k and v == "yes":
+            bool_vals += 10
+        elif not k and v == "no":
+            bool_vals += 1
+    assert_eq(bool_vals, 11)
+    assert_eq(m_bool.pop(false).unwrap_or(""), "no")
+    assert_eq(m_bool.len(), 1)
+    m_bool.remove(true)
+    assert(m_bool.is_empty())
+
+    mut s_bool: Set[Bool] := {true, false, true}
+    assert_eq(s_bool.len(), 2)
+    assert(s_bool.contains(true))
+    assert(s_bool.contains(false))
+    assert_eq(set_has_and_len(s_bool, false), (true, 2))
+    assert_eq("{s_bool}", "[false, true]")
+    assert_eq(s_bool, {false, true})
+    mut seen_true := 0
+    mut seen_false := 0
+    for flag in s_bool:
+        if flag:
+            seen_true += 1
+        else:
+            seen_false += 1
+    assert_eq(seen_true, 1)
+    assert_eq(seen_false, 1)
+    s_bool.remove(false)
+    assert_eq("{s_bool}", "[true]")
+
+    # Unit enum as Map key and Set element
+    mut m_color: Map[Color, Int] := {Color.Red: 1, Color.Blue: 3}
+    m_color[Color.Green] = 2
+    assert_eq(m_color[Color.Red], 1)
+    assert_eq(m_color.get(Color.Green).unwrap_or(0), 2)
+    assert_eq(map_has_and_len(m_color, Color.Blue), (true, 3))
+    mut m_color2: Map[Color, Int] := {}
+    m_color2.insert(Color.Blue, 3)
+    m_color2.insert(Color.Red, 1)
+    m_color2.insert(Color.Green, 2)
+    assert_eq(m_color, m_color2)
+    mut color_sum := 0
+    for c, v in m_color:
+        weight := match c:
+            Color.Red => 10
+            Color.Green => 20
+            Color.Blue => 30
+        color_sum += weight + v
+    assert_eq(color_sum, 66)
+    assert_eq(m_color.keys().len(), 3)
+    assert_eq(m_color.values().len(), 3)
+    assert_eq(m_color.pop(Color.Green).unwrap_or(0), 2)
+    assert_eq(m_color.take(Color.Red), 1)
+    m_color.remove(Color.Blue)
+    assert(m_color.is_empty())
+
+    mut s_color: Set[Color] := {Color.Red, Color.Blue, Color.Red}
+    s_color.add(Color.Green)
+    assert_eq(s_color.len(), 3)
+    assert(s_color.contains(Color.Green))
+    assert_eq(set_has_and_len(s_color, Color.Blue), (true, 3))
+    assert_eq(s_color, {Color.Green, Color.Blue, Color.Red})
+    mut enum_bits := 0
+    for c in s_color:
+        enum_bits += match c:
+            Color.Red => 1
+            Color.Green => 2
+            Color.Blue => 4
+    assert_eq(enum_bits, 7)
+    s_color.remove(Color.Green)
+    assert(not s_color.contains(Color.Green))
+    assert_eq(s_color.len(), 2)
+
+    # Inline-struct Map values keyed by unit enum, Bool, and sized int
+    mut by_color: Map[Color, Point] := {Color.Red: Point(1, 2), Color.Blue: Point(3, 4)}
+    by_color[Color.Green] = Point(5, 6)
+    assert_eq(by_color[Color.Red].x, 1)
+    assert_eq(by_color[Color.Green].y, 6)
+    mut in_place_y := 0
+    if let p = by_color.get(Color.Blue):
+        in_place_y = p.y
+    assert_eq(in_place_y, 4)
+    mut pt_sum := 0
+    for _, p in by_color:
+        pt_sum += p.x + p.y
+    assert_eq(pt_sum, 21)
+
+    mut by_bool: Map[Bool, Point] := {false: Point(10, 20), true: Point(30, 40)}
+    assert_eq(by_bool[true].x, 30)
+    assert_eq(by_bool[false].y, 20)
+    assert_eq("{by_bool}", "\{false: Point(x: 10, y: 20), true: Point(x: 30, y: 40)}")
+
+    print("widened map/set keys ok")

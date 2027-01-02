@@ -81,6 +81,8 @@ struct TaskShared {
     done: bool,
     /// the task's result until an await takes it.
     result: Option<i64>,
+    /// captured runtime error when an isolated OS-thread task trapped.
+    trap: Option<crate::failure::TaskTrap>,
     /// awaiters currently blocked in `cvar.wait`. completion only signals the
     /// condvar when this is non-zero: a detached or not-yet-awaited task then
     /// skips the notify entirely, and a later awaiter sees `done` before it
@@ -206,17 +208,28 @@ impl Slab {
     /// `mark_finished_and_maybe_reclaim`). only acts on the slot that still carries
     /// `generation`. returns the handle to unregister when it reclaimed right now,
     /// else `None`. mirrors `green_detach`.
+    #[cfg(test)]
     fn detach(&mut self, id: TaskId, generation: u32) -> Option<i64> {
-        let reclaim_now = {
+        self.detach_with_shared(id, generation).map(|(handle, _)| handle)
+    }
+
+    /// Same as `detach`, also returning the reclaimed task's `shared` handle so
+    /// `os_thread_detach` can check and log a trapped task outside `TASKS`.
+    fn detach_with_shared(
+        &mut self,
+        id: TaskId,
+        generation: u32,
+    ) -> Option<(i64, Arc<(Mutex<TaskShared>, Condvar)>)> {
+        let shared_if_reclaim = {
             let task = self.get_checked(id, generation)?;
             if task.finished {
-                true
+                Some(task.shared.clone())
             } else {
                 task.reclaim_on_done = true;
-                false
+                None
             }
         };
-        reclaim_now.then(|| self.free_slot(id))
+        shared_if_reclaim.map(|shared| (self.free_slot(id), shared))
     }
 }
 
@@ -233,16 +246,24 @@ pub unsafe extern "C" fn pith_spawn(closure_handle: i64) -> i64 {
     }
 }
 
-/// Run a compiler-emitted Pith closure body and release the task's owned
-/// closure reference.
+/// Run a compiler-emitted Pith closure body (inside an isolation catch frame
+/// when `isolated` is true) and release the task's owned closure reference.
 ///
 /// # Safety
 /// `closure_handle` must be a valid Pith closure handle whose ownership was
 /// transferred to the task.
-unsafe fn run_task_closure(closure_handle: i64) -> i64 {
+unsafe fn run_task_closure(
+    closure_handle: i64,
+    isolated: bool,
+) -> Result<i64, crate::failure::TaskTrap> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: `closure_handle` is a valid closure handle kept alive until released below.
-        unsafe { super::scheduler::invoke_closure(closure_handle) }
+        if isolated {
+            // SAFETY: `closure_handle` is a valid closure handle kept alive until released below.
+            unsafe { crate::failure::run_isolated_closure(closure_handle) }
+        } else {
+            // SAFETY: `closure_handle` is a valid closure handle kept alive until released below.
+            Ok(unsafe { super::scheduler::invoke_closure(closure_handle) })
+        }
     }));
     // the body has run, so release the one closure reference the task owned.
     // otherwise every spawned task leaks its closure environment (the emitter
@@ -252,14 +273,25 @@ unsafe fn run_task_closure(closure_handle: i64) -> i64 {
         // SAFETY: Task owned one reference to `closure_handle` transferred by `spawn`.
         unsafe { crate::runtime_core::release_closure(closure_handle) };
     }));
-    outcome.unwrap_or(0)
+    match outcome {
+        Ok(res) => res,
+        Err(_) => Ok(0),
+    }
 }
 
+#[cfg(test)]
 fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
+    os_thread_spawn_outcome(move || Ok(run()))
+}
+
+fn os_thread_spawn_outcome(
+    run: impl FnOnce() -> Result<i64, crate::failure::TaskTrap> + Send + 'static,
+) -> i64 {
     let shared = Arc::new((
         Mutex::new(TaskShared {
             done: false,
             result: None,
+            trap: None,
             waiters: 0,
         }),
         Condvar::new(),
@@ -293,7 +325,7 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
         // Contain Rust panics across both the task body and TLS teardown so
         // completion publication and slab reclamation always run and
         // `os_thread_await` can never deadlock on `!state.done`.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or(Ok(0));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             crate::runtime_core::release_thread_tls,
         ));
@@ -302,7 +334,10 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
             let (lock, cvar) = &*shared_clone;
             let mut state = lock_shared(lock);
             state.done = true;
-            state.result = Some(result);
+            match outcome {
+                Ok(result) => state.result = Some(result),
+                Err(trap) => state.trap = Some(trap),
+            }
             if state.waiters > 0 {
                 cvar.notify_all();
             }
@@ -311,7 +346,18 @@ fn os_thread_spawn_with(run: impl FnOnce() -> i64 + Send + 'static) -> i64 {
         // `finish_task` reclaim: reclaim our slot now if we were detached, else
         // record that we finished so a later detach reclaims immediately. done
         // outside the shared lock; the slab lock is a separate, un-nested lock.
-        let _ = lock_tasks().mark_finished_and_maybe_reclaim(index, generation);
+        let reclaimed = lock_tasks()
+            .mark_finished_and_maybe_reclaim(index, generation)
+            .is_some();
+        if reclaimed {
+            let trap = {
+                let (lock, _) = &*shared_clone;
+                lock_shared(lock).trap.take()
+            };
+            if let Some(trap) = trap {
+                crate::failure::log_detached_task_trap(&trap);
+            }
+        }
     });
 
     let join_handle = match spawned {
@@ -342,8 +388,10 @@ pub(crate) unsafe fn os_thread_spawn(closure_handle: i64) -> i64 {
     if closure_handle == 0 {
         return 0;
     }
+    let isolated = crate::failure::is_isolated();
     // SAFETY: Caller guarantees `closure_handle` is a valid closure handle transferred to this task.
-    let task_handle = os_thread_spawn_with(move || unsafe { run_task_closure(closure_handle) });
+    let task_handle =
+        os_thread_spawn_outcome(move || unsafe { run_task_closure(closure_handle, isolated) });
     if task_handle == 0 {
         // Spawn failed before the child thread ever started; release the
         // closure reference that was transferred to the task.
@@ -373,9 +421,22 @@ pub unsafe extern "C" fn pith_await(task_handle: i64) -> i64 {
 /// (Rust-style), so once the result is read the slab slot is reclaimed and the
 /// handle unregistered; a second await of the same handle, whether it runs
 /// after the first or alongside it, and an await of a stale/garbage one,
-/// answer `None`.
+/// answer `None`. If an isolated child task trapped, re-raises its error on
+/// the caller via `failure::fail_propagated`.
 pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
-    let (index, generation) = split_handle(task_handle)?;
+    match os_thread_await_outcome(task_handle) {
+        super::scheduler::AwaitOutcome::Value(v) => Some(v),
+        super::scheduler::AwaitOutcome::Unavailable => None,
+        super::scheduler::AwaitOutcome::Trapped(trap) => crate::failure::fail_propagated(trap),
+    }
+}
+
+fn os_thread_await_outcome(task_handle: i64) -> super::scheduler::AwaitOutcome {
+    use super::scheduler::AwaitOutcome;
+
+    let Some((index, generation)) = split_handle(task_handle) else {
+        return AwaitOutcome::Unavailable;
+    };
     // clone the join arc and take the JoinHandle out under the slab lock. the
     // clone lets us wait for the result without holding the slab lock (running
     // pith code can spawn, which needs the same lock). a stale handle whose slot
@@ -386,7 +447,9 @@ pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
             .map(|task| (task.shared.clone(), task.handle.take()))
     };
 
-    let (shared, join_handle) = taken?;
+    let Some((shared, join_handle)) = taken else {
+        return AwaitOutcome::Unavailable;
+    };
     if let Some(join_handle) = join_handle {
         // a native window for the cycle collector: the join blocks until the
         // task thread exits and reads no heap handle while it does. without
@@ -395,7 +458,7 @@ pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
         let _native = crate::cycle::native_bracket();
         let _ = join_handle.join();
     }
-    let result = {
+    let outcome = {
         let (lock, cvar) = &*shared;
         let mut state = lock_shared(lock);
         while !state.done {
@@ -406,9 +469,15 @@ pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
         // the result carries the task's count on whatever it returned, so only
         // one awaiter may have it, or it would be released twice. the first to
         // get here takes it, under the lock; an await of the same handle racing
-        // this one gets `None`, the answer green gives once the first await has
-        // retired the task.
-        state.result.take()
+        // this one gets `Unavailable`, the answer green gives once the first
+        // await has retired the task.
+        if let Some(trap) = state.trap.take() {
+            AwaitOutcome::Trapped(trap)
+        } else if let Some(val) = state.result.take() {
+            AwaitOutcome::Value(val)
+        } else {
+            AwaitOutcome::Unavailable
+        }
     };
 
     // the task is finished and we have consumed its result (we still hold `shared`
@@ -417,7 +486,7 @@ pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
     // was detached, or another awaiter of the same handle beat us) this is a safe
     // no-op and we skip the unregister.
     lock_tasks().reclaim(index, generation);
-    result
+    outcome
 }
 
 /// Codegen-facing "is this task done?" entrypoint. Routed through the scheduler
@@ -463,7 +532,15 @@ pub(crate) fn os_thread_detach(task_handle: i64) {
     let Some((index, generation)) = split_handle(task_handle) else {
         return;
     };
-    let _ = lock_tasks().detach(index, generation);
+    if let Some((_, shared)) = lock_tasks().detach_with_shared(index, generation) {
+        let trap = {
+            let (lock, _) = &*shared;
+            lock_shared(lock).trap.take()
+        };
+        if let Some(trap) = trap {
+            crate::failure::log_detached_task_trap(&trap);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +557,7 @@ mod tests {
                 Mutex::new(TaskShared {
                     done: finished,
                     result: None,
+                    trap: None,
                     waiters: 0,
                 }),
                 Condvar::new(),
@@ -655,5 +733,174 @@ mod tests {
             "os_thread_await must unblock even when release_thread_tls panics"
         );
         joiner.join().unwrap();
+    }
+
+    extern "C" fn os_cleanup_cb(closure: i64) -> i64 {
+        let flag = unsafe { crate::pith_closure_get_env(closure, 0) }
+            as *const std::sync::atomic::AtomicI64;
+        unsafe { (*flag).fetch_add(1, std::sync::atomic::Ordering::SeqCst) };
+        0
+    }
+
+    extern "C" fn os_child_traps_with_lock_and_cleanup(closure: i64) -> i64 {
+        let mu = unsafe { crate::pith_closure_get_env(closure, 0) }
+            as *mut crate::concurrency::mutex::PithMutexHandle;
+        let flag = unsafe { crate::pith_closure_get_env(closure, 1) };
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        unsafe { crate::concurrency::mutex::pith_mutex_lock(mu) };
+        let hook = crate::pith_closure_new(os_cleanup_cb as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(hook, 0, flag);
+            let tok = crate::failure::pith_isolate_push_cleanup(hook);
+            assert!(tok > 0);
+            crate::pith_closure_release(hook);
+        }
+        crate::failure::fail(String::from("os-child-boom"))
+    }
+
+    #[test]
+    fn isolated_os_thread_child_trap_reraises_on_await_and_runs_recovery() {
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::concurrency::sync_handle::pith_sync_release;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let mu = pith_mutex_new();
+        let cleanup_hits = AtomicI64::new(0);
+
+        extern "C" fn parent(closure: i64) -> i64 {
+            let mu_addr = unsafe { crate::pith_closure_get_env(closure, 0) };
+            let flag_addr = unsafe { crate::pith_closure_get_env(closure, 1) };
+            let child_closure = crate::pith_closure_new(
+                os_child_traps_with_lock_and_cleanup as *const () as usize as i64,
+            );
+            unsafe {
+                crate::pith_closure_set_env(child_closure, 0, mu_addr);
+                crate::pith_closure_set_env(child_closure, 1, flag_addr);
+            }
+            let child = unsafe { os_thread_spawn(child_closure) };
+            assert_ne!(child, 0);
+            os_thread_await(child).unwrap_or(0)
+        }
+
+        let parent_closure = crate::pith_closure_new(parent as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(parent_closure, 0, mu as i64);
+            crate::pith_closure_set_env(
+                parent_closure,
+                1,
+                (&cleanup_hits as *const AtomicI64) as i64,
+            );
+        }
+        let err = unsafe { crate::failure::run_isolated_closure(parent_closure) }.unwrap_err();
+        unsafe { crate::pith_closure_release(parent_closure) };
+        assert_eq!(err.message, "os-child-boom");
+        assert_eq!(cleanup_hits.load(Ordering::SeqCst), 1);
+
+        unsafe {
+            pith_mutex_lock(mu);
+            pith_mutex_unlock(mu);
+            pith_sync_release(mu as i64);
+        }
+    }
+
+    extern "C" fn os_grandchild_traps(_closure: i64) -> i64 {
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        crate::failure::fail(String::from("os-grandchild-boom"))
+    }
+
+    extern "C" fn os_middle_awaits_grandchild(_closure: i64) -> i64 {
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        let gc_closure = crate::pith_closure_new(os_grandchild_traps as *const () as usize as i64);
+        let gc = unsafe { os_thread_spawn(gc_closure) };
+        assert_ne!(gc, 0);
+        os_thread_await(gc).unwrap_or(0)
+    }
+
+    #[test]
+    fn isolated_os_thread_grandchild_inherits_isolation() {
+        extern "C" fn parent(_closure: i64) -> i64 {
+            let mid_closure =
+                crate::pith_closure_new(os_middle_awaits_grandchild as *const () as usize as i64);
+            let mid = unsafe { os_thread_spawn(mid_closure) };
+            assert_ne!(mid, 0);
+            os_thread_await(mid).unwrap_or(0)
+        }
+
+        let parent_closure = crate::pith_closure_new(parent as *const () as usize as i64);
+        let err = unsafe { crate::failure::run_isolated_closure(parent_closure) }.unwrap_err();
+        unsafe { crate::pith_closure_release(parent_closure) };
+        assert_eq!(err.message, "os-grandchild-boom");
+    }
+
+    extern "C" fn os_detached_trapper(closure: i64) -> i64 {
+        let gate = unsafe { crate::pith_closure_get_env(closure, 0) }
+            as *const std::sync::atomic::AtomicI64;
+        if !gate.is_null() {
+            while unsafe { (*gate).load(std::sync::atomic::Ordering::Acquire) } == 0 {
+                std::thread::yield_now();
+            }
+        }
+        crate::failure::fail(String::from("os-detached-boom"))
+    }
+
+    #[test]
+    fn isolated_os_thread_detached_before_and_after_trap_does_not_crash() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Case 1: detach while running, then child traps.
+        let gate = AtomicI64::new(0);
+        extern "C" fn spawn_and_detach_early(closure: i64) -> i64 {
+            let gate_addr = unsafe { crate::pith_closure_get_env(closure, 0) };
+            let c = crate::pith_closure_new(os_detached_trapper as *const () as usize as i64);
+            unsafe { crate::pith_closure_set_env(c, 0, gate_addr) };
+            let h = unsafe { os_thread_spawn(c) };
+            os_thread_detach(h);
+            h
+        }
+        let c1 = crate::pith_closure_new(spawn_and_detach_early as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(c1, 0, (&gate as *const AtomicI64) as i64) };
+        let h1 = unsafe { crate::failure::run_isolated_closure(c1) }.unwrap();
+        unsafe { crate::pith_closure_release(c1) };
+        gate.store(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let (idx, gen_id) = split_handle(h1).unwrap();
+            if lock_tasks().get_checked(idx, gen_id).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (idx, gen_id) = split_handle(h1).unwrap();
+        assert!(lock_tasks().get_checked(idx, gen_id).is_none());
+
+        // Case 2: child traps first, then caller detaches afterwards.
+        extern "C" fn spawn_no_detach(_closure: i64) -> i64 {
+            let c = crate::pith_closure_new(os_detached_trapper as *const () as usize as i64);
+            unsafe { crate::pith_closure_set_env(c, 0, 0) };
+            unsafe { os_thread_spawn(c) }
+        }
+        let c2 = crate::pith_closure_new(spawn_no_detach as *const () as usize as i64);
+        let h2 = unsafe { crate::failure::run_isolated_closure(c2) }.unwrap();
+        unsafe { crate::pith_closure_release(c2) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while os_thread_is_done(h2) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(os_thread_is_done(h2), 1);
+        os_thread_detach(h2);
+        assert_eq!(os_thread_await(h2), None);
+    }
+
+    extern "C" fn os_reports_isolated(_closure: i64) -> i64 {
+        crate::failure::pith_is_isolated()
+    }
+
+    #[test]
+    fn unisolated_os_thread_child_stays_unisolated() {
+        assert_eq!(crate::failure::pith_is_isolated(), 0);
+        let c = crate::pith_closure_new(os_reports_isolated as *const () as usize as i64);
+        let h = unsafe { os_thread_spawn(c) };
+        assert_eq!(os_thread_await(h), Some(0));
     }
 }

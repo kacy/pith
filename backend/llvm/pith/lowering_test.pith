@@ -39,12 +39,17 @@ fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
     if directory == "":
         fail "RUNTIME_FACTS is not set; run make backend-tests"
     mut lines: List[String] := []
+    mut seen: Set[String] := {}
     for line in lines_of(fs.read("{directory}/runtime.txt")!):
         words := line.split(" ")
         if words[0] == "option" and options.contains_key(words[1]):
             lines.push("option {words[1]} {options[words[1]]}")
+            seen.add(words[1])
         else:
             lines.push(line)
+    for key, value in options:
+        if key != "shards" and not seen.contains(key):
+            lines.push("option {key} {value}")
     runtime := parse_runtime_info(lines.join("\n"), fs.read("{directory}/prelude.ll")!)!
     runtime.shards = options.get("shards").unwrap_or(0)
     return runtime
@@ -1018,3 +1023,57 @@ test "prelude drops false memory attribute on struct alloc and finishes post_slo
     after_post := prelude.split("post_slow:\n")[1].split("\ns:\n")[0]
     assert(after_post.contains("tail call void @pith_struct_release_after_dtor(i64 %o)"))
     assert(not after_post.contains("store atomic i32 1,"))
+
+test "debug_info emits source_filename, real DWARF metadata, body !dbg and #dbg_declare for user vars":
+    ir := [
+        "file 1 \"demo/calc.pith\"",
+        "func_meta calc 1 10 \"calc\"",
+        "func calc 2 int",
+        "param a word",
+        "param __closure word",
+        "loc 11",
+        "load 1 a",
+        "iconst 2 7",
+        "add 3 1 2",
+        "store total$1 3",
+        "store __tmp 3",
+        "loc 12",
+        "fconst 4 2.5",
+        "store rate 4",
+        "loc 13",
+        "load 5 total$1",
+        "ret 5",
+        "endfunc",
+        "func main 0 int",
+        "iconst 1 3",
+        "iconst 2 0",
+        "call 3 calc int 2 1 2",
+        "ret 3",
+        "endfunc"
+    ].join(NEXT)
+    writer := modules_of(ir, {"shards": 1, "debug_info": 1})!
+    text := writer.text(0)
+    assert(text.starts_with("source_filename = \"module_0.ll\"\n"))
+    assert(text.contains("emissionKind: FullDebug"))
+    assert(text.contains("!DIFile(filename: \"demo/calc.pith\", directory: \"\")"))
+    assert(text.contains("distinct !DISubprogram(name: \"calc\", linkageName: \"p.calc\""))
+    f := definition(text, "calc")!
+    # entry allocas stay free of !dbg, while body instructions carry !dbg
+    assert(f.contains("  %\"x.a\" = alloca i64, align 8\n"))
+    assert(f.contains("    #dbg_declare(ptr %\"x.a\", !"))
+    assert(f.contains("    #dbg_declare(ptr %\"x.total$1\", !"))
+    assert(f.contains("    #dbg_declare(ptr %\"x.rate\", !"))
+    assert(not f.contains("#dbg_declare(ptr %\"x.__closure\""))
+    assert(not f.contains("#dbg_declare(ptr %\"x.__tmp\""))
+    assert(f.contains("add i64 ") and has_line(f, ["add i64 ", ", !dbg !"]))
+    assert(has_line(f, ["ret i64 ", ", !dbg !"]))
+    assert(text.contains("!DILocalVariable(name: \"a\", arg: 1,"))
+    assert(text.contains("!DILocalVariable(name: \"total\","))
+    assert(text.contains("!DILocalVariable(name: \"rate\","))
+    assert(not text.contains("!DILocalVariable(name: \"__closure\""))
+    assert(not text.contains("!DILocalVariable(name: \"__tmp\""))
+    # default non-debug lowering remains unchanged
+    plain := modules_of(ir, {"shards": 1})!.text(0)
+    assert(not plain.starts_with("source_filename = "))
+    assert(plain.contains("emissionKind: LineTablesOnly"))
+    assert(not plain.contains("#dbg_declare"))

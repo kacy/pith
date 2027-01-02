@@ -14,7 +14,7 @@ from checker_methods import declaration_that_runs
 from driver import get_resolved_module_path
 from pith_builtins import ASSERTIONS, CHANNEL, JOIN_BUILTINS, LISTS, SHOWS_VALUES, TABLE_TRACE, builtins_of, builtins_of_map, builtins_of_set
 from program_graph import ProgramFns, forget_implicit_calls, is_live_fn, is_runtime_module, node_typings, push_builtins, push_node_targets, types_in
-from types import TypeKind, get_type_info, get_type_name, is_error_type, is_integer_type
+from types import TypeKind, TID_BOOL, TID_POINTER, get_type_info, get_type_name, is_error_type, is_integer_type
 
 # ---------------------------------------------------------------
 # what can run
@@ -27,7 +27,20 @@ DECLARATIONS := {"fn_decl", "impl_decl", "test_decl", "interface_decl", "struct_
 # the functions of std.json, std.toml, std.yaml and std.config whose bodies the compiler
 # writes, and how the names of the functions that they call start. a call of the last one, the
 # method of ByteBuffer, is one of `write_number` when the text is that of a number.
-WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_", "write_string_utf8": "write_number"}
+WRITTEN_BODY_CALLS := {"decode_fields": "field_", "decode_root": "decode_root_", "decode_enum": "enum_variant_error", "node_value": "node_", "decode": "read_", "put_struct": "put_", "put_value": "put_", "write_string_utf8": "write_number"}
+
+fn is_word_key_tid(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    if is_integer_type(tid) or tid == TID_BOOL or tid == TID_POINTER:
+        return true
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Enum:
+        for vlist in info.variant_types:
+            if vlist.len() > 0:
+                return false
+        return true
+    return false
 
 # the declaration of a type, and the index of its module
 struct TypeDeclaration:
@@ -195,9 +208,9 @@ impl Reach:
         if info.kind == TypeKind.List or info.kind == TypeKind.Set or info.kind == TypeKind.Map:
             self.add_builtins(builtins_of(LISTS))
         if info.kind == TypeKind.Set:
-            self.add_builtins(builtins_of_set(is_integer_type(info.inner)))
+            self.add_builtins(builtins_of_set(is_word_key_tid(info.inner)))
         if info.kind == TypeKind.Map:
-            self.add_builtins(builtins_of_map(is_integer_type(info.key_type)))
+            self.add_builtins(builtins_of_map(is_word_key_tid(info.key_type)))
         if info.kind == TypeKind.Channel:
             self.add_builtins(builtins_of(CHANNEL))
         if info.kind == TypeKind.Struct or info.kind == TypeKind.Enum or info.kind == TypeKind.Primitive:

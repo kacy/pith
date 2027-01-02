@@ -1,0 +1,240 @@
+# End-to-end verification of hardened server failure isolation (Item 2C):
+# - Inherited child & grandchild task isolation, await re-trap with preserved backtrace,
+#   mutex recovery, and detached/unawaited task containment
+# - std.concurrent.Group permit release and sibling cancellation on trap
+# - std.db.postgres pool=1 transaction trap cleanup preventing pool exhaustion
+# - std.web route-level isolation returning 500 to middleware and running post-next cleanup
+
+import std.bytes as bytes
+import std.concurrent as concurrent
+import std.db.postgres as pg
+import std.debug as debug
+import std.net.http as http
+import std.net.tcp as tcp
+import std.time as time
+import std.web as web
+
+PG_MOCK_PORT := 20983
+
+fn child_oob(xs: List[Int]) -> Int:
+    mut s := 0
+    for v in xs:
+        s += v
+    if s < 0:
+        print("never1")
+        print("never2")
+        print("never3")
+        print("never4")
+    return xs[9]
+
+fn grandchild_div_zero(n: Int) -> Int:
+    mut s := n
+    if s < 0:
+        print("never1")
+        print("never2")
+        print("never3")
+        print("never4")
+    mut zero := 0
+    return 42 / zero
+
+fn middle_awaits_grandchild() -> Int:
+    t := spawn grandchild_div_zero(1)
+    return await t
+
+fn child_locks_and_traps(mu: Mutex, xs: List[Int]) -> Int:
+    mu.lock()
+    v := xs[9]
+    mu.unlock()
+    return v
+
+fn child_returns_value(x: Int) -> Int:
+    return x * 2
+
+fn group_traps_div_zero() -> Int!:
+    mut zero := 0
+    return 10 / zero
+
+fn group_observes_cancel(ctx: concurrent.Context, ran: AtomicInt) -> Int!:
+    ran.fetch_add(1)
+    if ctx.is_cancelled():
+        fail "sibling cancelled"
+    return 1
+
+fn pg_mock_reply_startup() -> Bytes:
+    buf := bytes.buffer()
+    # AuthenticationOk: 'R' (82), len=8, code=0
+    buf.write_byte(82) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(8) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    # ReadyForQuery: 'Z' (90), len=5, status='I' (73)
+    buf.write_byte(90) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(5) catch 0
+    buf.write_byte(73) catch 0
+    return buf.take_bytes()
+
+fn pg_mock_reply_ok() -> Bytes:
+    buf := bytes.buffer()
+    # CommandComplete: 'C' (67), len=7, "OK\0"
+    buf.write_byte(67) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(7) catch 0
+    buf.write_byte(79) catch 0
+    buf.write_byte(75) catch 0
+    buf.write_byte(0) catch 0
+    # ReadyForQuery: 'Z' (90), len=5, status='I' (73)
+    buf.write_byte(90) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(0) catch 0
+    buf.write_byte(5) catch 0
+    buf.write_byte(73) catch 0
+    return buf.take_bytes()
+
+fn serve_pg_mock_conn(fd: Int):
+    defer tcp.close(fd)
+    tcp.set_timeout(fd, 5000)
+    startup := tcp.read_bytes(fd, 4096) catch bytes.empty()
+    if bytes.len(startup) == 0:
+        return
+    tcp.write_all_bytes(fd, pg_mock_reply_startup()) catch 0
+    while true:
+        pkt := tcp.read_bytes(fd, 4096) catch bytes.empty()
+        if bytes.len(pkt) == 0:
+            return
+        # 'X' (88) is Terminate
+        if bytes.get(pkt, 0) == 88:
+            return
+        tcp.write_all_bytes(fd, pg_mock_reply_ok()) catch 0
+
+fn run_pg_mock_server(listener: Int, stop: AtomicInt):
+    while stop.load() == 0:
+        accepted := tcp.accept(listener)
+        if accepted.is_err:
+            break
+        spawn serve_pg_mock_conn(accepted.ok)
+
+test "isolated child task traps re-raise on await with preserved backtrace":
+    got_ok := AtomicInt(0)
+    ok_err := isolate_call(fn():
+        t := spawn child_returns_value(21)
+        got_ok.store(await t)
+    )
+    assert_eq(ok_err, "")
+    assert_eq(got_ok.load(), 42)
+
+    err := isolate_call(fn():
+        t := spawn child_oob([1, 2, 3])
+        v := await t
+        assert(v >= 0)
+    )
+    assert(err.contains("list index out of bounds: 9"))
+    bt := debug.last_error_backtrace()
+    assert(bt.contains("at child_oob ("))
+
+test "isolated grandchild tasks inherit isolation and propagate traps":
+    err := isolate_call(fn():
+        t := spawn middle_awaits_grandchild()
+        v := await t
+        assert(v >= 0)
+    )
+    assert(err.contains("division by zero"))
+    bt := debug.last_error_backtrace()
+    assert(bt.contains("at grandchild_div_zero ("))
+
+test "isolated child task unlocks held mutex on trap and detached child does not crash":
+    mu := Mutex()
+    err := isolate_call(fn():
+        t := spawn child_locks_and_traps(mu, [1, 2])
+        v := await t
+        assert(v >= 0)
+    )
+    assert(err.contains("list index out of bounds: 9"))
+    # Must not deadlock: the child's isolation frame unlocked `mu`.
+    mu.lock()
+    mu.unlock()
+
+    # Fire-and-forget detached and discarded tasks spawned inside isolate_call
+    # must log and finish cleanly without ending the process.
+    outer := isolate_call(fn():
+        t := spawn child_oob([1, 2])
+        t.detach()
+        spawn child_oob([3, 4])
+    )
+    assert_eq(outer, "")
+    time.delay(40)
+
+test "postgres pool=1 survives repeated traps inside transactions without exhausting the pool":
+    listener := tcp.listen("127.0.0.1", PG_MOCK_PORT)!
+    stop := AtomicInt(0)
+    spawn run_pg_mock_server(listener, stop)
+
+    db := pg.open("postgres://u:p@127.0.0.1:20983/d?pool=1")!
+    mut zero := 0
+    for _ in 0..5:
+        trap := isolate_call(fn():
+            tx := db.begin() catch why:
+                assert_eq(why, "")
+                return
+            x := 1 / zero
+            assert(x == 0)
+            tx.commit() catch false
+        )
+        assert(trap.contains("division by zero"))
+
+    # If any of the 5 crashed transactions leaked its pool slot, begin() on pool=1
+    # would block for 30s and fail. With Pin cleanup hooks it succeeds immediately.
+    tx := db.begin()!
+    assert(tx.commit()!)
+
+    db.close()
+    stop.store(1)
+    tcp.close(listener)
+
+test "web route trapping via spawned child returns 500 to middleware and runs cleanup":
+    inflight := AtomicInt(0)
+    seen_status := AtomicInt(0)
+    mw := fn(next: fn(web.Request) -> http.HttpResponse, req: web.Request) -> http.HttpResponse:
+        inflight.fetch_add(1)
+        resp := next(req)
+        seen_status.store(resp.status)
+        inflight.fetch_sub(1)
+        return resp
+    handler := fn(req: web.Request) -> http.HttpResponse:
+        t := spawn child_oob([1, 2])
+        n := await t
+        return http.text(200, "{n}")
+
+    app := web.new().use_mw(web.access_log).use_mw(mw).get("/child-boom", handler)
+    req := http.build_http_request(bytes.from_string_utf8("GET /child-boom HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    resp := app.serve(req)
+    assert_eq(resp.status, 500)
+    assert_eq(inflight.load(), 0)
+    assert_eq(seen_status.load(), 500)
+
+test "group_limited inside isolated handler releases permit and cancels siblings on trap":
+    ran := AtomicInt(0)
+    mut group_errs: List[String] := []
+    outer := isolate_call(fn():
+        g := concurrent.group_limited(concurrent.background(), 1)
+        ctx := g.ctx
+        g.go(group_traps_div_zero)
+        g.go(fn() => group_observes_cancel(ctx, ran))
+        res := g.wait()
+        if res.is_err:
+            group_errs.push(res.err)
+    )
+    assert_eq(outer, "")
+    assert_eq(group_errs.len(), 1)
+    assert(group_errs[0].contains("division by zero"))
+    assert_eq(ran.load(), 1)

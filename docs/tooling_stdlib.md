@@ -10,7 +10,7 @@ you need for a tool that works on Pith code itself.
 | [`std.glob`](#find-files) | Finds files by pattern |
 | [`std.text.scanner`](#scan-text) | Steps through text and keeps track of lines and columns |
 | [`std.diagnostic`](#show-an-error) | Prints an error with its source line, or as JSON |
-| [`std.debug`](#get-a-stack-trace) | Stack traces |
+| [`std.debug`](#get-a-stack-trace) | Stack traces, process memory, and runtime allocation counters |
 | [`std.pith.highlight`, `std.pith.lexer`](#color-pith-code) | Colors Pith code, or splits it into tokens |
 | [`std.lsp`](#talk-to-an-editor) | The messages editors and language servers send |
 
@@ -189,6 +189,52 @@ It's `""` if the program has no line information.
 `debug.last_error_backtrace()` is for code that uses `isolate_call`. It returns the
 trace of the last crash that was caught on this task. [Failure
 isolation](failure_isolation.md) covers that. With `PITH_BACKTRACE=0`, it's always `""`.
+
+### Inspect memory and allocation sites
+
+`debug.memory_stats()` returns a `MemoryStats` with the process `rss_bytes` and
+`virt_bytes` from the operating system.
+
+`debug.runtime_memory_stats()` returns a `RuntimeMemoryStats` that adds runtime
+allocation and cycle-collector counters to those OS numbers:
+
+```pith
+import std.debug as debug
+
+fn main():
+    stats := debug.runtime_memory_stats()
+    print("rss={stats.rss_bytes} virt={stats.virt_bytes}")
+    if stats.perf_stats_enabled:
+        print("live structs={stats.live_structs()} strings={stats.live_strings()} lists={stats.live_lists()}")
+    if stats.cycle_gc_enabled:
+        print("cycle gc passes={stats.cycle_collections} reclaimed={stats.cycle_whites_freed}")
+```
+
+`RuntimeMemoryStats` reads relaxed runtime atomics without taking locks. Allocation
+counters (`struct_allocs`/`struct_frees`, `cstring_allocs`/`cstring_frees`,
+`list_allocs`/`list_frees`, `bytes_allocs`/`bytes_frees`, `bytes_allocated`,
+`channel_allocs`/`channel_frees`) stay at zero unless `PITH_PERF_STATS=1` is set at
+startup. The helper methods `live_structs()`, `live_strings()`, `live_lists()`,
+`live_bytes()`, and `live_channels()` return `max(allocs - frees, 0)`. Cycle-collector
+counters (`cycle_collections`, `cycle_whites_freed`, `cycle_suspects_buffered`,
+`cycle_suspects_overflowed`) stay at zero unless `PITH_CYCLE_GC=1` is set.
+
+To see which compiled functions allocate the most while a program is running, start it
+with `PITH_ALLOC_SITES=<n>` (1 samples every allocation; a larger `n` samples one in `n`)
+and call `debug.alloc_sites_report(limit = 20)`:
+
+```pith
+import std.debug as debug
+
+fn main():
+    report := debug.alloc_sites_report(20)
+    if report != "":
+        print(report)
+```
+
+`limit` is clamped to 1 through 200. Build with `PITH_KEEP_SYMBOLS=1` so the report shows
+function names instead of `<unknown>`. When `PITH_ALLOC_SITES` is unset or no samples
+have been recorded, `alloc_sites_report()` returns `""`.
 
 ## Color Pith code
 

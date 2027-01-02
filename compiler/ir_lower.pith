@@ -6,7 +6,7 @@ from ast import Node, add_leaf, branch_ends, get_node, node_child, node_child_co
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
 from checker_tables import c_has_expr_type, c_set_expr_type
 from types import TypeKind, TID_NONE, TID_VOID, add_type_info, get_type_info, is_array_type, is_error_type, stored_bytes, ti_optional, type_text
-from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
+from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_drop_mark, ir_emit_holds_mark, ir_emit_value_mark
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
 from ir_ast_helpers import ir_is_binding_kind
 from ir_metadata import ir_is_map_type, ir_map_call, ir_opt_getter_pair_name
@@ -4221,6 +4221,14 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     if conversion_call.len() > 0:
         converted_r := ir_reg()
         ir_emit_call1(converted_r, conversion_call, ir_for_iter_conversion_return_kind(keyed_type), iter_r)
+        if ir_count_marks:
+            conv_tid := c_get_expr_type(node.children[0])
+            if conv_tid >= 0:
+                conv_info := get_type_info(conv_tid)
+                if conv_info.kind == TypeKind.Set and conv_info.inner >= 0:
+                    ir_emit_drop_mark(converted_r, conv_info.inner)
+                elif conv_info.kind == TypeKind.Map and conv_info.key_type >= 0:
+                    ir_emit_drop_mark(converted_r, conv_info.key_type)
         if iter_release_kind.len() > 0:
             ir_rc_release_reg(iter_r, iter_release_kind)
         iter_r = converted_r

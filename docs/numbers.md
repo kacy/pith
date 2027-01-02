@@ -103,6 +103,43 @@ fn main():
   `wrapping_uint16()`, `wrapping_uint32()`, `wrapping_uint()` and `wrapping_uint64()`
   convert to that type and keep whatever bits fit.
 
+### Saturating and checked arithmetic
+
+When an overflow or out-of-range conversion should clamp or return `none` instead of
+stopping the program (for example when computing deadlines, TTLs, offsets, or scores):
+
+```pith
+fn main():
+    max64 := 9223372036854775807
+    min64 := -9223372036854775808
+    print("{max64.saturating_add(10)}")
+    print("{min64.saturating_neg()}")
+    print("{UInt8(3).saturating_sub(UInt8(10))}")
+
+    sum := max64.checked_add(1).unwrap_or(0)
+    quot := (10).checked_div(0).unwrap_or(-1)
+    n := (42.9).to_int_checked().unwrap_or(0)
+    bad := (1.0e30).to_int_checked()
+    print("{sum} {quot} {n} {bad == none}")
+```
+
+```
+9223372036854775807
+9223372036854775807
+0
+0 -1 42 true
+```
+
+- `saturating_add`, `saturating_sub`, and `saturating_mul` work on every integer type and
+  clamp to that type's bounds on overflow.
+- `saturating_neg()` works on signed integer types (`Int`, `Int8`..`Int64`) and maps the
+  minimum value to the maximum value.
+- `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, and `checked_rem` work on
+  every integer type and return `T?` (`none` on overflow or division by zero).
+- `checked_neg()` works on signed integer types and returns `none` for the minimum value.
+- `Float.to_int_checked()` returns `Int?`, truncating toward zero and returning `none`
+  for `NaN`, infinities, values below `-2^63`, or values at or above `2^63`.
+
 `std.bits` has bitwise helpers (`band`, `bor`, `xor`, `invert`, `shl`, `shr`), masks
 (`mask8`, `mask16`, `mask32`, `mask64`), 32-bit and 64-bit wrapping adds (`add32`, `add64`),
 and rotates (`rotl32`, `rotr32`, `rotl64`, `rotr64`). A rotate takes its amount modulo the

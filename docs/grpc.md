@@ -247,6 +247,25 @@ conn := grpc.dial_with_config("catalog.internal", 443, cfg)!
 The config has to offer `h2`. You can close it as soon as the call to dial
 returns. [TLS](tls.md#who-closes-a-config) explains why.
 
+For mutual TLS (mTLS), TLS 1.3 enforcement, custom handshake timeouts, or
+`with_verify_connection` hooks on the server, build a `tls.Config` and pass it to
+`grpc.serve_tls_with_config`, `grpc.serve_body_tls_with_config`, or
+`grpc.serve_stream_tls_with_config` (or `h2server.listen_h2_tls_with_config` and
+`h2server.listen_h2_tls_streaming_with_config` directly):
+
+```pith no-check
+cfg := tls.server_config("server.crt", "server.key")!.require_client_ca_file("ca.crt")!.require_tls13()
+defer cfg.close()
+grpc.serve_stream_tls_with_config("0.0.0.0", 443, cfg, dispatch)!
+```
+
+When `config` has no ALPN protocols configured, the server defaults to
+`["h2", "http/1.1"]`. When ALPN is set explicitly (such as `["h2"]`), it is preserved
+and must include `"h2"`. The server borrows `config` without closing it. For custom
+accept loops that filter connections before the handshake, call
+`grpc.serve_stream_connection(fd, dispatch)` or
+`grpc.serve_stream_tls_connection(conn, dispatch)`.
+
 ## Check who's calling
 
 `grpc.incoming_metadata()` gives a handler the caller's headers, with lowercase
@@ -376,7 +395,8 @@ stream in both directions, mix `recv` and `send` in any order.
 Returning ends the call with `OK`, and failing ends it with your status. A
 message that doesn't decode comes out of `recv` as `INVALID_ARGUMENT`.
 
-The call also has `metadata()`, `deadline_ms()`, `closing()` and
+The call also has `metadata()`, `deadline_ms()`, `closing()`, `peer_address()`,
+`tls_state()` (returning `tls.ConnectionState?`, or `none` on plaintext `h2c`), and
 `finish(status, message)`.
 
 ### From the client

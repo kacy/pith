@@ -122,8 +122,8 @@ String (byte-indexed; interpolation "{expr}" "{val:08.2}"):
   .pad_left(Int,String)->String .pad_right(Int,String)->String .chars()->List[String] .get(Int)->String? .pointer()->Pointer
 Bytes & std.bytes:
   .len()->Int .is_empty()->Bool .get(Int)->Int? .slice(Int,Int)->Bytes .concat(Bytes)->Bytes .to_string_utf8()->String! .pointer()->Pointer
-  std.bytes: empty() from_string_utf8(String)->Bytes get(Bytes,Int)->Int eq(Bytes,Bytes)->Bool
-             decode_utf8(Bytes)->String!Utf8DecodeError to_string_lossy(Bytes)->String buffer()->ByteBuffer
+  std.bytes: empty() zeros(Int)->Bytes! filled(Int,Int)->Bytes! from_string_utf8(String)->Bytes get(Bytes,Int)->Int eq(Bytes,Bytes)->Bool
+             decode_utf8(Bytes)->String!Utf8DecodeError to_string_lossy(Bytes)->String buffer()->ByteBuffer (.write_zeros/.write_filled) array_filled(Int,Int)->ByteArray! (.resize_fill)
 List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|unit enum|Pointer|String|Bytes|immutable @derive(Eq,Hash) struct/enum):
   List: .len() .is_empty() .push(T) .pop()->T? .get(Int)->T? .first()->T? .last()->T? .contains(T)->Bool
         .index_of(T)->Int? .slice(Int,Int)->List[T] .insert(Int,T) .remove(Int) .extend(List[T]) .clear()
@@ -135,8 +135,9 @@ List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|uni
   Array[T,N]: Array[T,N](val) .len()->Int .get(Int)->T? .to_list()->List[T] (value-copied; == compares elements)
 Numbers, T?, T!:
   Int/UInt/Int8..UInt64: .to_string() .to_float() .to_int() .trailing_zeros() .leading_zeros()
-                         .wrapping_add/sub/mul(x) .wrapping_int{8,16,32}() .wrapping_uint{8,16,32,64}() .wrapping_uint()
-  Float: .to_string() .to_int() | Bool: .to_string()
+                         .wrapping_add/sub/mul(x) .saturating_add/sub/mul(x) .saturating_neg() .checked_add/sub/mul/div/rem(x)->T? .checked_neg()->T?
+                         .wrapping_int{8,16,32}() .wrapping_uint{8,16,32,64}() .wrapping_uint()
+  Float: .to_string() .to_int() .to_int_checked()->Int? | Bool: .to_string()
   T?: .unwrap_or(T)->T .value()->T (traps on none) | T!/T!E: fields .is_ok .is_err .ok .err; .unwrap_or(T) .or_else(fn(E)->T!E2)
 Concurrency (builtins + std.concurrent):
   Channel[T]() / Channel[T](cap): .send(T)->Bool .recv()->T? .try_send(T)->Bool .try_recv()->T? .close()->Bool .is_closed() .len() .cap()

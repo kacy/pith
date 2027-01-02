@@ -833,14 +833,38 @@ pub fn array_from_bytes(data: Bytes) -> ByteArray:
         append(buf, data.pointer(), n)
     return ByteArray(buf)
 
+# create an immutable byte slice of `count` copies of `value` (0..=255).
+pub fn filled(count: Int, value: Int) -> Bytes!:
+    if count < 0:
+        fail "byte count must be non-negative"
+    if value < 0 or value > 255:
+        fail "byte value must be in 0..=255"
+    if count == 0:
+        return empty()
+    buf := new_buffer(0)
+    if not grow(buf, count):
+        fail "out of memory for bytes"
+    unsafe memset(buf.start, Int32(value), count)
+    buf.count = count
+    return buf.take_bytes()
+
+# create an immutable byte slice of `count` zero bytes.
+pub fn zeros(count: Int) -> Bytes!:
+    return filled(count, 0)
+
 # create a mutable byte array filled with one byte value.
 pub fn array_filled(count: Int, value: Int) -> ByteArray!:
     if count < 0:
         fail "byte array count must be non-negative"
-    out := array_with_capacity(count)
-    for i in 0..count:
-        out.push(value)!
-    return out
+    if value < 0 or value > 255:
+        fail "byte value must be in 0..=255"
+    buf := new_buffer(0)
+    if count > 0:
+        if not grow(buf, count):
+            fail "out of memory for byte array"
+        unsafe memset(buf.start, Int32(value), count)
+        buf.count = count
+    return ByteArray(buf)
 
 impl ByteBuffer:
     fn write(data: Bytes) -> Int!:
@@ -889,6 +913,24 @@ impl ByteBuffer:
         unsafe self.start.store[UInt8](value.wrapping_uint8(), self.count)
         self.count = self.count.wrapping_add(1)
         return 1
+
+    # append `count` copies of `value` (0..=255) in one memset call.
+    pub fn write_filled(count: Int, value: Int) -> Int!:
+        if count < 0:
+            fail "byte buffer fill count must be non-negative"
+        if value < 0 or value > 255:
+            fail "byte value must be in 0..=255"
+        if count == 0:
+            return 0
+        if count > self.size.wrapping_sub(self.count) and not grow(self, count):
+            fail "out of memory for byte buffer"
+        unsafe memset(self.start.offset(self.count), Int32(value), count)
+        self.count = self.count.wrapping_add(count)
+        return count
+
+    # append `count` zero bytes in one memset call.
+    pub fn write_zeros(count: Int) -> Int!:
+        return self.write_filled(count, 0)
 
     fn write_string_utf8(text: String) -> Int!:
         n := text.len()
@@ -1202,6 +1244,28 @@ impl ByteArray:
 
     fn push(value: Int) -> Int!:
         return self.held.write_byte(value)
+
+    # append `count` copies of `value` (0..=255) in one memset call.
+    pub fn write_filled(count: Int, value: Int) -> Int!:
+        return self.held.write_filled(count, value)
+
+    # append `count` zero bytes in one memset call.
+    pub fn write_zeros(count: Int) -> Int!:
+        return self.held.write_zeros(count)
+
+    # resize the array in place to `new_len`, truncating or filling any added
+    # tail with `value` (0..=255) in one memset call.
+    pub fn resize_fill(new_len: Int, value: Int) -> Int!:
+        if new_len < 0:
+            fail "byte array length must be non-negative"
+        if value < 0 or value > 255:
+            fail "byte value must be in 0..=255"
+        if new_len < self.held.count:
+            self.held.truncate(new_len)
+            return new_len
+        if new_len > self.held.count:
+            self.held.write_filled(new_len.wrapping_sub(self.held.count), value)!
+        return new_len
 
     fn len() -> Int:
         return self.held.count
@@ -1825,3 +1889,74 @@ test "ByteArray copy, take_bytes, popcount, and in-place SIMD ops":
     assert_eq(h1.get(64), 0x80)
     assert_eq(h1.take_bytes().len(), 12288)
     assert_eq(h1.len(), 0)
+
+test "memset-backed zeros, filled, array_filled, write_zeros, write_filled, and resize_fill":
+    # Argument validation catches invalid bytes even when count is 0.
+    assert(array_filled(0, 256).is_err)
+    assert(array_filled(0, -1).is_err)
+    assert(array_filled(-1, 0).is_err)
+    assert(filled(0, 256).is_err)
+    assert(zeros(-1).is_err)
+
+    # Zero-length fills do not allocate or call memset on null.
+    assert_eq(zeros(0)!.len(), 0)
+    assert_eq(filled(0, 0xAB)!.len(), 0)
+    empty_arr := array_filled(0, 0xAB)!
+    assert_eq(empty_arr.len(), 0)
+
+    # Large 1 MiB memset fill and byte verification.
+    big := array_filled(1048576, 0)!
+    assert_eq(big.len(), 1048576)
+    assert_eq(big.get(0), 0)
+    assert_eq(big.get(524288), 0)
+    assert_eq(big.get(1048575), 0)
+    assert_eq(big.popcount(), 0)
+
+    pat := array_filled(1024, 0xAB)!
+    assert_eq(pat.len(), 1024)
+    assert_eq(pat.get(0), 0xAB)
+    assert_eq(pat.get(511), 0xAB)
+    assert_eq(pat.get(1023), 0xAB)
+
+    z := zeros(256)!
+    assert_eq(z.len(), 256)
+    assert_eq(z[0], 0)
+    assert_eq(z[255], 0)
+    f := filled(128, 0x5A)!
+    assert_eq(f.len(), 128)
+    assert_eq(f[0], 0x5A)
+    assert_eq(f[127], 0x5A)
+
+    # ByteBuffer write_zeros and write_filled across empty, partial, and growth paths.
+    buf := buffer()
+    assert(buf.write_zeros(-1).is_err)
+    assert(buf.write_filled(0, 256).is_err)
+    assert_eq(buf.write_zeros(0)!, 0)
+    assert_eq(buf.len(), 0)
+    assert_eq(buf.write_zeros(32)!, 32)
+    assert_eq(buf.write_filled(4000, 0xCD)!, 4000)
+    assert_eq(buf.write_zeros(16)!, 16)
+    out := buf.take_bytes()
+    assert_eq(out.len(), 4048)
+    assert_eq(out[0], 0)
+    assert_eq(out[31], 0)
+    assert_eq(out[32], 0xCD)
+    assert_eq(out[4031], 0xCD)
+    assert_eq(out[4032], 0)
+    assert_eq(out[4047], 0)
+
+    # ByteArray write_zeros, write_filled, and in-place resize_fill.
+    arr := array_from_bytes(from_string_utf8("hi"))
+    assert(arr.resize_fill(-1, 0).is_err)
+    assert(arr.resize_fill(2, 256).is_err)
+    assert_eq(arr.resize_fill(8, 0x2E)!, 8)
+    assert_eq(arr.bytes().to_string_utf8()!, "hi......")
+    assert_eq(arr.resize_fill(4, 0)!, 4)
+    assert_eq(arr.bytes().to_string_utf8()!, "hi..")
+    assert_eq(arr.write_zeros(2)!, 2)
+    assert_eq(arr.len(), 6)
+    assert_eq(arr.get(4), 0)
+    assert_eq(arr.get(5), 0)
+    assert_eq(arr.write_filled(2, 0x21)!, 2)
+    assert_eq(arr.get(6), 0x21)
+    assert_eq(arr.get(7), 0x21)

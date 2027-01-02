@@ -523,9 +523,9 @@ fn check_missing_returns(decl_idx: Int):
 # but it doesn't replace one of these for a call on the type.
 OWN_METHODS := {
     "String": "len to_string trim to_upper to_lower is_empty contains starts_with ends_with index_of last_index_of index_of_any split split_exact substring replace repeat pad_left pad_right chars get strip_prefix strip_suffix split_once pointer",
-    "Bytes": "len is_empty slice concat pointer",
-    "Int": "to_string to_float to_int trailing_zeros leading_zeros wrapping_add wrapping_sub wrapping_mul",
-    "Float": "to_string to_int is_nan is_infinite is_finite to_bits",
+    "Bytes": "len is_empty get slice concat pointer",
+    "Int": "to_string to_float to_int trailing_zeros leading_zeros wrapping_add wrapping_sub wrapping_mul saturating_add saturating_sub saturating_mul saturating_neg checked_add checked_sub checked_mul checked_div checked_rem checked_neg",
+    "Float": "to_string to_int to_int_checked is_nan is_infinite is_finite to_bits",
     "Bool": "to_string",
 }
 
@@ -6005,9 +6005,18 @@ fn check_int_method_call(method: String, recv_tid: Int, args: List[Int], scope_i
     # `+`, `-` and `*` stop the program when the result does not fit. these
     # wrap it into the type's range instead, for hashing and the other places
     # where wrapping is the arithmetic intended.
-    if method == "wrapping_add" or method == "wrapping_sub" or method == "wrapping_mul":
+    if method == "wrapping_add" or method == "wrapping_sub" or method == "wrapping_mul" or method == "saturating_add" or method == "saturating_sub" or method == "saturating_mul":
         expect_one_typed_argument(method, args, recv_tid, scope_id)
         return recv_tid
+    if method == "checked_add" or method == "checked_sub" or method == "checked_mul" or method == "checked_div" or method == "checked_rem":
+        expect_one_typed_argument(method, args, recv_tid, scope_id)
+        return add_type_info(ti_optional(recv_tid))
+    if method == "saturating_neg" or method == "checked_neg":
+        if get_type_name(recv_tid).starts_with("UInt"):
+            report_error("E209", type_text(recv_tid) + " is unsigned and has no method '" + method + "'")
+            return TID_ERR
+        expect_no_arguments(method, args)
+        return if method == "saturating_neg": recv_tid else: add_type_info(ti_optional(recv_tid))
     # `UInt8(x)` and the other conversions stop the program when x does not
     # fit. these keep the low bits of the two's complement value instead.
     target := wrapping_conversion_target(method)
@@ -6078,6 +6087,9 @@ fn check_float_method_call(method: String, args: List[Int], scope_id: Int) -> In
     if method == "to_int" or method == "to_bits":
         expect_no_arguments(method, args)
         return TID_INT
+    if method == "to_int_checked":
+        expect_no_arguments(method, args)
+        return add_type_info(ti_optional(TID_INT))
     if method == "is_nan" or method == "is_infinite" or method == "is_finite":
         expect_no_arguments(method, args)
         return TID_BOOL

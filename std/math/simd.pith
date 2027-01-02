@@ -608,3 +608,34 @@ test "concurrent green tasks compute SIMD distances safely":
     for task in tasks:
         total := await task
         assert(total > 0.0)
+
+test "dot and l2_sq fall back to f64 on f32 overflow and avoid false NaN":
+    # Opposite-sign large components cancel cleanly to 0.0 instead of +Inf + (-Inf) = NaN.
+    a_cancel := f32_from_list([2.0e19, 2.0e19])
+    b_cancel := f32_from_list([2.0e19, -2.0e19])
+    assert_eq(dot_f32(a_cancel, b_cancel), 0.0)
+    assert_eq(cosine_similarity_f32(a_cancel, b_cancel), 0.0)
+
+    # Large dot and l2_sq values exceeding f32::MAX remain finite in f64.
+    a_big := f32_from_list([2.0e19, 0.0])
+    zeros := f32_from_list([0.0, 0.0])
+    dot_big := dot_f32(a_big, a_big)
+    l2_big := l2_sq_f32(a_big, zeros)
+    assert(dot_big.is_finite())
+    assert(l2_big.is_finite())
+    assert(close(dot_big, 4.0e38, 1.0e33))
+    assert(close(l2_big, 4.0e38, 1.0e33))
+
+    # Difference overflow in f32 (2e38 - (-2e38) > f32::MAX) also recovers in f64.
+    a_sub := f32_from_list([2.0e38])
+    b_sub := f32_from_list([-2.0e38])
+    l2_sub := l2_sq_f32(a_sub, b_sub)
+    assert(l2_sub.is_finite())
+    assert(close(l2_sub, 1.6e77, 1.0e72))
+
+    # Genuine NaN inputs still return NaN.
+    nan := 0.0 / 0.0
+    v_nan := f32_from_list([nan, 1.0])
+    v_one := f32_from_list([1.0, 1.0])
+    assert(dot_f32(v_nan, v_one).is_nan())
+    assert(l2_sq_f32(v_nan, v_one).is_nan())

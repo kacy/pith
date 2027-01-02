@@ -1,0 +1,188 @@
+# Verify saturating_* and checked_* methods across all integer widths and Float.to_int_checked().
+
+fn opt_eq[T](a: T?, b: T) -> Bool:
+    if let v = a:
+        return v == b
+    return false
+
+fn test_i64_ops():
+    max64 := 9223372036854775807
+    min64 := -9223372036854775808
+
+    # saturating_add / sub / mul / neg
+    assert_eq(max64.saturating_add(1), max64)
+    assert_eq(max64.saturating_add(max64), max64)
+    assert_eq(min64.saturating_add(-1), min64)
+    assert_eq(min64.saturating_add(min64), min64)
+    assert_eq((10).saturating_add(20), 30)
+    assert_eq(max64.saturating_add(-1), max64 - 1)
+    assert_eq(min64.saturating_add(1), min64 + 1)
+
+    assert_eq(min64.saturating_sub(1), min64)
+    assert_eq(min64.saturating_sub(max64), min64)
+    assert_eq(max64.saturating_sub(-1), max64)
+    assert_eq(max64.saturating_sub(min64), max64)
+    assert_eq((10).saturating_sub(25), -15)
+    assert_eq(min64.saturating_sub(min64), 0)
+
+    assert_eq(max64.saturating_mul(2), max64)
+    assert_eq(max64.saturating_mul(-2), min64)
+    assert_eq(min64.saturating_mul(-1), max64)
+    assert_eq((-1).saturating_mul(min64), max64)
+    assert_eq(min64.saturating_mul(2), min64)
+    assert_eq((2).saturating_mul(min64), min64)
+    assert_eq(min64.saturating_mul(-2), max64)
+    assert_eq(min64.saturating_mul(0), 0)
+    assert_eq((0).saturating_mul(min64), 0)
+    assert_eq(min64.saturating_mul(1), min64)
+    assert_eq((1).saturating_mul(min64), min64)
+    assert_eq((-7).saturating_mul(6), -42)
+
+    assert_eq(min64.saturating_neg(), max64)
+    assert_eq(max64.saturating_neg(), -max64)
+    assert_eq((0).saturating_neg(), 0)
+    assert_eq((-42).saturating_neg(), 42)
+
+    # checked_add / sub / mul / div / rem / neg (both materialized T? and zero-alloc opt-pair)
+    assert(max64.checked_add(1) == none)
+    assert(min64.checked_add(-1) == none)
+    assert_eq(max64.checked_add(-1).unwrap_or(0), max64 - 1)
+    mut sum_ok := 0
+    if let s = (100).checked_add(23):
+        sum_ok = s
+    assert_eq(sum_ok, 123)
+    stored_opt := (5).checked_add(7)
+    assert(opt_eq(stored_opt, 12))
+    stored_none := max64.checked_add(5)
+    assert(stored_none == none)
+
+    assert(min64.checked_sub(1) == none)
+    assert(max64.checked_sub(-1) == none)
+    assert_eq(min64.checked_sub(min64).unwrap_or(-1), 0)
+
+    assert(max64.checked_mul(2) == none)
+    assert(min64.checked_mul(-1) == none)
+    assert((-1).checked_mul(min64) == none)
+    assert(min64.checked_mul(2) == none)
+    assert((2).checked_mul(min64) == none)
+    assert_eq(min64.checked_mul(0).unwrap_or(-1), 0)
+    assert_eq((0).checked_mul(min64).unwrap_or(-1), 0)
+    assert_eq(min64.checked_mul(1).unwrap_or(0), min64)
+    assert_eq((-1).checked_mul(max64).unwrap_or(0), -max64)
+    assert_eq((7).checked_mul(-9).unwrap_or(0), -63)
+
+    assert((10).checked_div(0) == none)
+    assert(min64.checked_div(-1) == none)
+    assert_eq((10).checked_div(3).unwrap_or(0), 3)
+    assert_eq(min64.checked_div(1).unwrap_or(0), min64)
+    assert_eq(min64.checked_div(2).unwrap_or(0), -4611686018427387904)
+
+    assert((10).checked_rem(0) == none)
+    assert(min64.checked_rem(-1) == none)
+    assert_eq((10).checked_rem(3).unwrap_or(-1), 1)
+    assert_eq((-10).checked_rem(3).unwrap_or(0), -1)
+
+    assert(min64.checked_neg() == none)
+    assert_eq(max64.checked_neg().unwrap_or(0), -max64)
+    assert_eq((0).checked_neg().unwrap_or(-1), 0)
+
+fn test_sized_ints():
+    # Int8
+    i8_max := Int8(127)
+    i8_min := Int8(-128)
+    assert_eq(i8_max.saturating_add(Int8(1)), i8_max)
+    assert_eq(i8_min.saturating_sub(Int8(1)), i8_min)
+    assert_eq(Int8(20).saturating_mul(Int8(10)), i8_max)
+    assert_eq(Int8(-20).saturating_mul(Int8(10)), i8_min)
+    assert_eq(i8_min.saturating_neg(), i8_max)
+    assert(i8_max.checked_add(Int8(1)) == none)
+    assert(i8_min.checked_sub(Int8(1)) == none)
+    assert(i8_min.checked_neg() == none)
+    assert(i8_min.checked_div(Int8(-1)) == none)
+    assert(i8_min.checked_rem(Int8(-1)) == none)
+    assert_eq(Int8(100).checked_add(Int8(27)).unwrap_or(Int8(0)), i8_max)
+
+    # Int16 and Int32
+    i16_max := Int16(32767)
+    i16_min := Int16(-32768)
+    assert_eq(i16_max.saturating_add(Int16(5)), i16_max)
+    assert_eq(i16_min.saturating_neg(), i16_max)
+    assert(i16_min.checked_div(Int16(-1)) == none)
+
+    i32_max := Int32(2147483647)
+    i32_min := Int32(-2147483648)
+    assert_eq(i32_max.saturating_mul(Int32(2)), i32_max)
+    assert_eq(i32_min.saturating_mul(Int32(-1)), i32_max)
+    assert(i32_max.checked_mul(Int32(2)) == none)
+    assert_eq(Int32(50000).checked_mul(Int32(40000)).unwrap_or(Int32(0)), Int32(2000000000))
+
+    # UInt8 / UInt16 / UInt32 (including UInt32::MAX * UInt32::MAX > INT64_MAX)
+    u8_max := UInt8(255)
+    assert_eq(u8_max.saturating_add(UInt8(10)), u8_max)
+    assert_eq(UInt8(3).saturating_sub(UInt8(10)), UInt8(0))
+    assert_eq(UInt8(20).saturating_mul(UInt8(20)), u8_max)
+    assert(u8_max.checked_add(UInt8(1)) == none)
+    assert(UInt8(3).checked_sub(UInt8(4)) == none)
+    assert(UInt8(10).checked_div(UInt8(0)) == none)
+    assert_eq(UInt8(10).checked_div(UInt8(3)).unwrap_or(UInt8(0)), UInt8(3))
+
+    u32_max := UInt32(4294967295)
+    assert_eq(u32_max.saturating_mul(u32_max), u32_max)
+    assert(u32_max.checked_mul(u32_max) == none)
+    assert_eq(UInt32(65535).checked_mul(UInt32(65535)).unwrap_or(UInt32(0)), UInt32(4294836225))
+    assert_eq(UInt32(5).saturating_sub(UInt32(99)), UInt32(0))
+
+    # UInt / UInt64
+    u64_max := (-1).wrapping_uint64()
+    u64_zero := UInt64(0)
+    u64_one := UInt64(1)
+    u64_two := UInt64(2)
+    assert_eq(u64_max.saturating_add(u64_one), u64_max)
+    assert_eq(u64_zero.saturating_sub(u64_one), u64_zero)
+    assert_eq(u64_max.saturating_mul(u64_two), u64_max)
+    assert_eq(u64_max.saturating_mul(u64_zero), u64_zero)
+    assert(u64_max.checked_add(u64_one) == none)
+    assert(u64_zero.checked_sub(u64_one) == none)
+    assert(u64_max.checked_mul(u64_two) == none)
+    assert_eq(u64_max.checked_mul(u64_one).unwrap_or(u64_zero), u64_max)
+    assert_eq(u64_max.checked_mul(u64_zero).unwrap_or(u64_one), u64_zero)
+    assert(u64_max.checked_div(u64_zero) == none)
+    assert_eq(u64_max.checked_div(u64_two).unwrap_or(u64_zero), UInt64(9223372036854775807))
+    assert_eq(u64_max.checked_rem(u64_two).unwrap_or(u64_zero), u64_one)
+
+fn test_float_to_int_checked():
+    nan := 0.0 / 0.0
+    pos_inf := 1.0 / 0.0
+    neg_inf := -1.0 / 0.0
+
+    assert(nan.to_int_checked() == none)
+    assert(pos_inf.to_int_checked() == none)
+    assert(neg_inf.to_int_checked() == none)
+
+    # 2^63 is the first out-of-range positive value; 2^63 - 1024 is the largest exact f64 < 2^63.
+    assert((9223372036854775808.0).to_int_checked() == none)
+    assert((1.0e30).to_int_checked() == none)
+    assert((-1.0e30).to_int_checked() == none)
+    assert((-9223372036854777856.0).to_int_checked() == none)
+
+    assert_eq((9223372036854774784.0).to_int_checked().unwrap_or(0), 9223372036854774784)
+    assert_eq((-9223372036854775808.0).to_int_checked().unwrap_or(0), -9223372036854775808)
+    assert_eq((3.9).to_int_checked().unwrap_or(0), 3)
+    assert_eq((-3.9).to_int_checked().unwrap_or(0), -3)
+    assert_eq((-0.0).to_int_checked().unwrap_or(-1), 0)
+
+    # Verify both opt-pair consumption and materialized Int?.
+    mut got := 0
+    if let n = (42.75).to_int_checked():
+        got = n
+    assert_eq(got, 42)
+    boxed := (99.1).to_int_checked()
+    assert(opt_eq(boxed, 99))
+    boxed_none := nan.to_int_checked()
+    assert(boxed_none == none)
+
+fn main():
+    test_i64_ops()
+    test_sized_ints()
+    test_float_to_int_checked()
+    print("ok")

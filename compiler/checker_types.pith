@@ -13,6 +13,7 @@ from checker_modules import module_generic_target_name, split_qualified_name
 from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_type, interface_value_blocker, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, register_struct_default
 from checker_instances import add_request, enter_new_type, enter_request, instance_refusal
 from checker_guards import register_struct_field_frozen, register_struct_field_weak
+from checker_attrs import register_struct_attrs, register_enum_attrs, type_is_deeply_hashable, validate_type_derives
 from checker_arrays import make_array_type, refuse_array, refuse_misplaced_array
 from checker_extern import C_FLOAT
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
@@ -425,9 +426,8 @@ pub fn resolve_assoc_binding(binding_node: Int, params: List[String], args: List
 # ---------------------------------------------------------------
 
 # why a type can't be a set element or a map key, as a message writes it ("a list", "Float"), or
-# "" when it can. a container hashes integers, Bool, payload-free enums, the text of a String, or
-# the content of a Bytes. for any other type it would hash the word or what that points at, so
-# equal values would not be found. a type parameter passes here, and each instance is judged again.
+# "" when it can. a container hashes integers, Bool, payload-free enums, Strings, Bytes, and
+# deeply immutable structs or payload-carrying enums with @derive(Eq, Hash).
 fn unhashable_component_phrase(tid: Int) -> String:
     if tid < 0:
         return ""
@@ -437,12 +437,22 @@ fn unhashable_component_phrase(tid: Int) -> String:
     if info.kind == TypeKind.List or info.kind == TypeKind.Map or info.kind == TypeKind.Set:
         return "a " + info.kind.name()
     if info.kind == TypeKind.Struct:
+        mut seen: Map[Int, Bool] := {}
+        if type_is_deeply_hashable(tid, seen) == "":
+            return ""
         return "a struct"
     if info.kind == TypeKind.Enum:
+        mut has_payload := false
         for vlist in info.variant_types:
             if vlist.len() > 0:
-                return "an enum with payloads"
-        return ""
+                has_payload = true
+                break
+        if not has_payload:
+            return ""
+        mut seen: Map[Int, Bool] := {}
+        if type_is_deeply_hashable(tid, seen) == "":
+            return ""
+        return "an enum with payloads"
     if info.kind == TypeKind.Function:
         return "a function value"
     if info.kind == TypeKind.Tuple:
@@ -465,9 +475,15 @@ pub fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) ->
     phrase := unhashable_component_phrase(tid)
     if phrase.len() == 0:
         return false
-    mut msg := phrase + " cannot be " + position + "; a set element and a map key hash int, bool, unit enum, string, and bytes flavors only"
-    if get_type_info(tid).kind == TypeKind.Optional:
+    info := get_type_info(tid)
+    mut msg := phrase + " cannot be " + position + "; a set element and a map key require an integer, Bool, String, Bytes, unit enum, or immutable @derive(Eq, Hash) struct/enum"
+    if info.kind == TypeKind.Optional:
         msg = "an optional cannot be " + position + "; store List[T?] or key by the payload instead"
+    elif info.kind == TypeKind.Struct or info.kind == TypeKind.Enum:
+        mut seen: Map[Int, Bool] := {}
+        why := type_is_deeply_hashable(tid, seen)
+        if why.len() > 0:
+            msg = "{phrase} cannot be {position}: {why}"
     if node_idx >= 0:
         report_error_at(node_idx, "E254", msg)
     else:
@@ -585,6 +601,8 @@ pub fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> I
                 field_types.push(TID_ERR)
     leave_signature_scope(user)
     set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
+    register_struct_attrs(tid, decl_idx, false)
+    validate_type_derives(tid, decl_idx)
     enter_request(previous_request)
     return tid
 
@@ -623,6 +641,8 @@ pub fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int
             variant_types.push(vtypes)
     leave_signature_scope(user)
     set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
+    register_enum_attrs(tid, decl_idx, false)
+    validate_type_derives(tid, decl_idx)
     enter_request(previous_request)
     return tid
 

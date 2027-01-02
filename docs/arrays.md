@@ -115,9 +115,9 @@ A copy costs time, and a large array costs more. When you only need one element,
 ## Indexes
 
 An index outside of the array never reads or writes anything. If the index is a number in
-the source, the program doesn't compile (E332). Otherwise it's looked at when the program
-runs, and works as for a list: the program stops, or in a function that returns `T!` you
-get an error.
+the source, the program doesn't compile (E332). Otherwise `a[i]` checks the bounds at run
+time and traps if out of range, in both plain and `T!` functions. Use `a.get(i)` to get a
+`T?` without trapping.
 
 A loop over `0..a.len()`, or over a range whose numbers are inside of the array, needs no
 test at all.
@@ -127,8 +127,8 @@ elements that has another loop inside is written out, one pass after another.
 
 ## Lists
 
-`len()` and `to_list()` are the only methods of an array. For the others, make a list
-first:
+`len()`, `get(i)`, and `to_list()` are the methods on an array. For the others, make a
+list first:
 
 ```pith
 fn first_four(items: List[Int]) -> Array[Int, 4]:

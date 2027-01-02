@@ -1,0 +1,92 @@
+# Regression test for static borrow checker marks on Channel fields, Set loops,
+# and optional-enum fields passed to read-only helpers in the presence of Drop types.
+import std.bytes as bytes
+
+guard drop_mu:
+    mut last_drop := ""
+    mut dropped: List[String] := []
+
+struct ActiveDropper:
+    label: String
+
+impl Drop for ActiveDropper:
+    fn drop():
+        locked drop_mu:
+            last_drop = self.label
+            dropped.clear()
+
+enum Collection:
+    List(List[Bytes])
+    Hash(Map[Bytes, Bytes])
+    Set(Set[Bytes])
+
+struct KvEntry:
+    kind: Int
+    data: Bytes
+    mut collection: Collection?
+
+fn collection_mem(col: Collection?) -> Int:
+    if let c = col:
+        match c:
+            Collection.List(xs) =>
+                mut total := 0
+                for x in xs:
+                    total += x.len()
+                return total
+            Collection.Hash(m) =>
+                mut total := 0
+                for k, v in m:
+                    total += k.len() + v.len()
+                return total
+            Collection.Set(s) =>
+                mut total := 0
+                for k in s:
+                    total += k.len()
+                return total
+    return 0
+
+fn entry_payload_bytes(entry: KvEntry) -> Int:
+    if entry.kind == 0:
+        return entry.data.len()
+    return collection_mem(entry.collection)
+
+fn reset_entry(entry: KvEntry):
+    entry.collection = none
+
+struct Sub:
+    id: Int
+    ch: Channel[Bytes]
+
+struct Broker:
+    guard mu:
+        channels: Map[Bytes, List[Sub]]
+
+impl Broker:
+    # Return subscriber counts for each requested channel name.
+    pub fn numsub(channels: List[Bytes]) -> List[(Bytes, Int)]:
+        mut out: List[(Bytes, Int)] := []
+        locked self.mu:
+            for ch_name in channels:
+                mut cnt := 0
+                if let subs = self.channels.get(ch_name):
+                    cnt = subs.len()
+                out.push((ch_name, cnt))
+        return out
+
+fn main():
+    _d := ActiveDropper("drop")
+    e1 := KvEntry(1, bytes.empty(), Collection.Set({bytes.from_string_utf8("ab"), bytes.from_string_utf8("cde")}))
+    e2 := KvEntry(1, bytes.empty(), Collection.Hash({bytes.from_string_utf8("k"): bytes.from_string_utf8("val")}))
+    e3 := KvEntry(1, bytes.empty(), Collection.List([bytes.from_string_utf8("hello")]))
+    assert_eq(entry_payload_bytes(e1), 5)
+    assert_eq(entry_payload_bytes(e2), 4)
+    assert_eq(entry_payload_bytes(e3), 5)
+    reset_entry(e1)
+    assert_eq(entry_payload_bytes(e1), 0)
+
+    b := Broker(channels: {bytes.from_string_utf8("c1"): [Sub(1, Channel[Bytes](2))]})
+    res := b.numsub([bytes.from_string_utf8("c1"), bytes.from_string_utf8("c2")])
+    assert_eq(res.len(), 2)
+    assert_eq(res[0].1, 1)
+    assert_eq(res[1].1, 0)
+    print("ok")

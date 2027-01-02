@@ -90,10 +90,13 @@ docs: 0
 shop: 2
 ```
 
-Keys are integers, `String` or `Bytes`. A map doesn't keep its keys in order, so
-sort them if you're going to show them to anyone.
+Keys can be integers, `Bool`, payload-free enums, `String`, `Bytes`, or deeply
+immutable structs and enums marked `@derive(Eq, Hash)` ([derives](../derives.md)). A
+map doesn't keep its keys in order, so sort them if you're going to show them to anyone.
 
-There are sets too: `{"blog", "shop"}`, with `contains` and `add`.
+There are sets too: `{"blog", "shop"}`, with `contains` and `add`. Lists, maps, and sets
+compare by contents with `==` and `!=`. When a lookup might miss, use `.get(...)`, since
+`xs[i]` and `m[k]` always trap on a miss.
 
 ## Two names, one list
 

@@ -1113,7 +1113,9 @@ fn copy_peer_certificate_list(items: List[PeerCertificate]) -> List[PeerCertific
         out.push(copy_peer_certificate(item))
     return out
 
-fn copy_connection_state(state: ConnectionState) -> ConnectionState:
+# Return an independent deep copy of a TLS ConnectionState so concurrent
+# callers on the same connection never share mutable certificate/SAN lists.
+pub fn copy_connection_state(state: ConnectionState) -> ConnectionState:
     return ConnectionState(state.version, state.cipher_suite, state.negotiated_protocol, state.did_resume, state.peer_common_name, state.peer_issuer_common_name, state.peer_serial_hex, state.peer_not_before, state.peer_not_after, copy_string_list(state.peer_dns_names), copy_string_list(state.peer_ip_addresses), state.peer_certificate_count, copy_peer_certificate_list(state.peer_certificates), state.peer_chain_present, state.client_auth_requested, state.client_auth_verified)
 
 fn empty_connection_state() -> ConnectionState:
@@ -3871,6 +3873,10 @@ impl Config:
             r.alpn = next_protocols
         config_edit(self.handle, install)
         return self
+
+    # Return a copy of the ALPN protocols configured on this Config.
+    pub fn alpn_protocols() -> List[String]:
+        return config_record(self.handle).alpn
 
     fn with_client_certificate(cert_path: String, key_path: String) -> Config!:
         cert_pem := read_file(cert_path)!

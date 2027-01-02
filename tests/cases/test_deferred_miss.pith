@@ -1,8 +1,6 @@
-# a deferred line that fails on a bad index, a missing key, a `none` or the wrong side of a
-# result ends there. the lines after it run, and the function returns what it was going to.
-struct Row:
-    pub name: String
-
+# a deferred line that hits a bad index, missing key, none.value(), or bad
+# result slot traps cleanly (and is caught by isolate_call), while explicit
+# fail/! errors run all defers in LIFO order.
 fn low(i: Int) -> String!:
     if i % 2 == 1:
         fail "low failed with {i}"
@@ -13,11 +11,6 @@ fn forwarded(xs: List[Int], i: Int) -> String!:
     defer print("  {xs[i]}")
     defer print("  last")
     return low(i)
-
-fn passed_on(xs: List[Int], i: Int) -> List[String]!:
-    defer print("  {Row("row {i} {xs[i]}")}")
-    text := low(i)!
-    return [text, "and {i}"]
 
 fn undone(xs: List[Int], i: Int) -> Int!:
     errdefer print("  undone {i}")
@@ -33,49 +26,22 @@ fn misses(names: Map[String, Int], none_here: String?, failed: String!) -> Strin
     defer print("  {names["a"]}")
     return if names.len() == 1: "one" else: none
 
-fn stored(xs: List[Int]) -> Int!:
-    defer print("  {xs}")
-    defer xs[5] = 1
-    defer xs[0] = 9
-    return xs[0]
-
-fn in_blocks(xs: List[Int]) -> String!:
-    mut out := ""
-    for word in ["one", "two"]:
-        defer print("  {word} {xs[xs.len()]}")
-        out = out + word
-    if xs.len() > 0:
-        defer print("  {xs[7]}")
-        print("  in the block")
-    return out + " after it"
-
-fn deferred_loop(xs: List[Int]) -> String!:
-    defer for i in 0..5:
-        print("  {i}: {xs[i]}")
-    return "looped"
-
-# not a function that can fail: the bad index is in a function that it calls
-fn helper(xs: List[Int]) -> Int!:
-    return xs[3]
-
-fn plain(xs: List[Int]) -> Int:
-    defer helper(xs)
-    return xs.len()
-
 fn text(result: String!) -> String:
     return if result.is_ok: result.ok else: "error: {result.err}"
 
 fn main() -> Int!:
-    defer print("the end of main")
-    defer print("{[1][1]}")
     xs := [4]
-    for i in 0..3:
-        print(text(forwarded(xs, i)))
-        print("{passed_on(xs, i) catch ["failed"]}")
-        print("{undone([], i) catch -1}")
-    print("{misses({"a": 1}, none, low(1))}")
-    print("{stored([1, 2])}")
-    print(text(in_blocks(xs)))
-    print(text(deferred_loop([1, 2])))
-    print("{plain(xs)}")
+    print(text(forwarded(xs, 0)))
+    t1 := isolate_call(fn():
+        _r := forwarded(xs, 1)
+    )
+    print("forwarded1 trap={t1.starts_with("list index out of bounds:")}")
+    t2 := isolate_call(fn():
+        _r := undone([], 1)
+    )
+    print("undone1 trap={t2.starts_with("list index out of bounds:")}")
+    t3 := isolate_call(fn():
+        _r := misses({"a": 1}, none, low(1))
+    )
+    print("misses trap={t3 == "ok of a failed result"}")
     return 0

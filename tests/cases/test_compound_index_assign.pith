@@ -1,7 +1,11 @@
 # compound assignment through an index: the container and key are evaluated
 # once, the element read through them and the result stored back.
+# out-of-bounds or missing-key compound updates trap uniformly inside `T!`.
 struct Tally:
     counts: List[Int]
+
+struct IntCell:
+    mut val: Int = -1
 
 mut calls := 0
 
@@ -16,6 +20,15 @@ fn bump(xs: List[Int], i: Int) -> Int!:
 fn bump_key(m: Map[String, Int], k: String) -> Int!:
     m[k] += 1
     return m[k]
+
+fn run_bump(f: fn() -> Int!) -> Int:
+    cell := IntCell()
+    err := isolate_call(fn():
+        cell.val = f() catch -2
+    )
+    if err != "":
+        return -1
+    return cell.val
 
 fn main() -> Int:
     xs := [1, 2, 3]
@@ -48,6 +61,6 @@ fn main() -> Int:
     t.counts[next_slot()] += 4
     print("field {t.counts[1]} calls {calls}")
 
-    print("fallible {bump(xs, 0).unwrap_or(0 - 1)} {bump(xs, 9).unwrap_or(0 - 1)}")
-    print("fallible map {bump_key(m, "a").unwrap_or(0 - 1)} {bump_key(m, "zz").unwrap_or(0 - 1)}")
+    print("fallible {run_bump(fn() => bump(xs, 0))} {run_bump(fn() => bump(xs, 9))}")
+    print("fallible map {run_bump(fn() => bump_key(m, "a"))} {run_bump(fn() => bump_key(m, "zz"))}")
     return 0

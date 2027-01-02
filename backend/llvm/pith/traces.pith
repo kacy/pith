@@ -355,7 +355,7 @@ impl Sources:
             code := line.trim()
             if code.starts_with("."):
                 if code.starts_with(".section"):
-                    is_debug = code.contains(".debug_") or code.contains("__DWARF,")
+                    is_debug = is_debug_section(code)
                 elif code == ".text" or code == ".data" or code == ".bss":
                     is_debug = false
             # this is about the whole object, wherever it is. without it, apple's linker takes all
@@ -410,7 +410,7 @@ impl Sources:
             code := line.trim()
             if code.starts_with("."):
                 if code.starts_with(".section"):
-                    is_debug = code.contains(".debug_") or code.contains("__DWARF,")
+                    is_debug = is_debug_section(code)
                 elif code == ".text" or code == ".data" or code == ".bss":
                     is_debug = false
             if not is_debug:
@@ -510,6 +510,10 @@ fn all_digits(text: String) -> Bool:
         if not is_digit(byte_at(text, i)):
             return false
     return true
+
+fn is_debug_section(code: String) -> Bool:
+    rest := code.strip_prefix(".section").unwrap_or("").trim()
+    return rest.starts_with(".debug_") or rest.starts_with("\".debug_") or rest.starts_with("__DWARF,")
 
 fn normalize_debug_path(path: String) -> String:
     return if path == "": "pith" else: paths.clean(path)

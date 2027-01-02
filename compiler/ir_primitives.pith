@@ -11,8 +11,8 @@ from types import TypeKind, get_type_info
 from ir_builder import ir_emit, ir_load_slot, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_map_call, ir_runtime_call_name, ir_set_call
-from ir_state import ir_count_marks, ir_last_was_ret, ir_local_sym, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
-from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_rc_kind_for_tid, ir_retkind, ir_tuple_element_kind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
+from ir_state import ir_active_eq_depth_reg, ir_count_marks, ir_last_was_ret, ir_local_sym, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
+from ir_types import ir_enum_eq_symbol_for_tid, ir_hash_fn_symbol_for_tid, ir_is_declared_callable, ir_is_skey_tid, ir_rc_kind, ir_rc_kind_for_tid, ir_retkind, ir_skey_eq_symbol_for_tid, ir_struct_eq_depth_symbol_for_tid, ir_struct_eq_symbol_for_tid, ir_tuple_element_kind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
 # Call & label emission
@@ -720,9 +720,20 @@ fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit_collection_eq_step(eq, ir_emit_value_eq_for_tid(elem_tid, a_elem_r, b_elem_r), eq.unequal_l, index_r, loop_l)
     return ir_emit_collection_eq_end(eq)
 
+# emit (hash_r, eq_fn_r) for a struct or boxed-enum Map/Set key of type `key_tid`.
+pub fn ir_emit_skey_hash_and_eq(key_r: Int, key_tid: Int) -> (Int, Int):
+    hash_sym := ir_hash_fn_symbol_for_tid(key_tid)
+    hash_r := ir_reg()
+    ir_emit_call1(hash_r, hash_sym, "int", key_r)
+    eq_sym := ir_skey_eq_symbol_for_tid(key_tid)
+    eq_r := ir_reg()
+    ir_emit("funcref {eq_r} {eq_sym}")
+    return (hash_r, eq_r)
+
 fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
+    is_skey := ir_is_skey_tid(key_tid)
     key_kind := ir_type_from_tid(key_tid)
-    map_type := match key_kind:
+    map_type := if is_skey: "map_skey" else: match key_kind:
         "int" | "bool" => "map_int"
         "bytes" => "map_bytes"
         _ => "map"
@@ -738,17 +749,29 @@ fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     cleanup_l := ir_label()
     index_r := ir_emit_collection_eq_head(eq, loop_l, body_l, cleanup_l)
     key_r := ir_reg()
-    ir_emit_call2(key_r, "pith_list_get_value", key_kind, keys_r, index_r)
+    ir_emit_call2(key_r, "pith_list_get_value", if is_skey: "struct" else: key_kind, keys_r, index_r)
+    mut h_r := -1
+    mut eq_r := -1
     has_key_r := ir_reg()
-    ir_emit_call2(has_key_r, ir_map_call("map_contains_key", map_type), "bool", b_r, key_r)
+    if is_skey:
+        skey_pair := ir_emit_skey_hash_and_eq(key_r, key_tid)
+        h_r = skey_pair.0
+        eq_r = skey_pair.1
+        ir_emit_call4(has_key_r, "map_contains_skey", "bool", b_r, key_r, h_r, eq_r)
+    else:
+        ir_emit_call2(has_key_r, ir_map_call("map_contains_key", map_type), "bool", b_r, key_r)
     ir_emit("brif {has_key_r} {has_key_l} {differs_l}")
     ir_emit_label(has_key_l)
     getter := ir_map_call("map_get_strict", map_type)
     val_kind := if ir_type_from_tid(val_tid) == "float": "float" else: "unknown"
     a_val_r := ir_reg()
-    ir_emit_call2(a_val_r, getter, val_kind, a_r, key_r)
     b_val_r := ir_reg()
-    ir_emit_call2(b_val_r, getter, val_kind, b_r, key_r)
+    if is_skey:
+        ir_emit_call4(a_val_r, getter, val_kind, a_r, key_r, h_r, eq_r)
+        ir_emit_call4(b_val_r, getter, val_kind, b_r, key_r, h_r, eq_r)
+    else:
+        ir_emit_call2(a_val_r, getter, val_kind, a_r, key_r)
+        ir_emit_call2(b_val_r, getter, val_kind, b_r, key_r)
     ir_emit_collection_eq_step(eq, ir_emit_value_eq_for_tid(val_tid, a_val_r, b_val_r), differs_l, index_r, loop_l)
     ir_emit_label(differs_l)
     ir_emit("store {eq.result} {eq.zero_r}")
@@ -775,7 +798,13 @@ pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
         return ir_emit_list_value_eq(info.inner, a_r, b_r)
     if info.kind == TypeKind.Set:
         same_r := ir_reg()
-        ir_emit_call2(same_r, ir_set_call("set_equal", ir_type_from_tid(tid)), "bool", a_r, b_r)
+        if ir_is_skey_tid(info.inner):
+            eq_sym := ir_skey_eq_symbol_for_tid(info.inner)
+            eq_r := ir_reg()
+            ir_emit("funcref {eq_r} {eq_sym}")
+            ir_emit_call3(same_r, "set_equal_skey", "bool", a_r, b_r, eq_r)
+        else:
+            ir_emit_call2(same_r, ir_set_call("set_equal", ir_type_from_tid(tid)), "bool", a_r, b_r)
         return same_r
     if info.kind == TypeKind.Map:
         return ir_emit_map_value_eq(info.key_type, info.value_type, a_r, b_r)
@@ -784,6 +813,7 @@ pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
 fn ir_emit_inner_value_eq(inner_tid: Int, a_r: Int, b_r: Int) -> Int:
     inner_kind := ir_type_from_tid(inner_tid)
     enum_eq_sym := ir_enum_eq_symbol_for_tid(inner_tid)
+    struct_eq_sym := ir_struct_eq_symbol_for_tid(inner_tid)
     val_eq := ir_reg()
     if inner_kind == "string":
         ir_emit_call2_raw(val_eq, "string_eq", "bool", a_r, b_r)
@@ -793,6 +823,12 @@ fn ir_emit_inner_value_eq(inner_tid: Int, a_r: Int, b_r: Int) -> Int:
         ir_emit("feq {val_eq} {a_r} {b_r}")
     elif enum_eq_sym.len() > 0:
         ir_emit_call2(val_eq, enum_eq_sym, "bool", a_r, b_r)
+    elif struct_eq_sym.len() > 0:
+        depth_sym := if ir_active_eq_depth_reg >= 0: ir_struct_eq_depth_symbol_for_tid(inner_tid) else: ""
+        if depth_sym.len() > 0:
+            ir_emit_call3(val_eq, depth_sym, "bool", a_r, b_r, ir_active_eq_depth_reg)
+        else:
+            ir_emit_call2(val_eq, struct_eq_sym, "bool", a_r, b_r)
     else:
         ir_emit("eq {val_eq} {a_r} {b_r}")
     return val_eq

@@ -7,27 +7,453 @@
 from ast import Node, extern_library, get_node, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type, called_declaration
-from types import TypeKind, TID_BYTES, TID_FLOAT, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
+from types import TypeKind, TID_BYTES, TID_FLOAT, TID_INT, TID_INT8, TID_INT16, TID_INT32, TID_INT64, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, get_type_name, is_integer_type, lookup_type_id
 from ir_common import ir_method_symbol, ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_list_type, ir_is_map_type, ir_is_void_method, ir_map_call, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_zero_reg
 from ir_state import IrEmitHooks, ir_boxed_enums, ir_current_arc_func, ir_current_global_symbol, ir_current_module_path, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_opt_pair_kinds, ir_opt_pair_val_regs, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types, ir_array_call_idx, ir_array_target
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_rc_kind, ir_rc_kind_for_tid, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
-from ir_arrays import ir_array_until_use, ir_emit_array_list, ir_end_struct_use, ir_is_array, ir_use_struct_of
-from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_rc_kind, ir_emit_int_literal_text, ir_emit_call2, ir_emit_getter_pair, ir_emit_map_find, ir_emit_ok_result_tuple
+from ir_arrays import ir_array_until_use, ir_emit_array_get, ir_emit_array_list, ir_end_struct_use, ir_is_array, ir_use_struct_of
+from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_skey_hash_and_eq, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_rc_kind, ir_emit_int_literal_text, ir_emit_call2, ir_emit_getter_pair, ir_emit_map_find, ir_emit_ok_result_tuple
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_new_list, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
-from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_rc_kind_for_expr, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_tuple_elem_code, ir_variant_receiver_enum_name, ir_wrap_to_tid
+from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_lookup_impl_method_for, ir_lookup_impl_method_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_rc_kind_for_expr, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_tuple_elem_code, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
-from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_derive_emit import ir_emit_debug_value, ir_emit_hash_value
 from ir_display_emit import ir_emit_result_value_to_string
-from ir_dtors_tracers import ir_emit_boxing_call, ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into_inline_struct, ir_emit_share_into_map, ir_emit_share_reg, ir_emit_tuple_dtor_for_sig
+from ir_dtors_tracers import ir_emit_boxing_call, ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into, ir_emit_share_into_inline_struct, ir_emit_share_into_map, ir_emit_share_reg, ir_emit_tuple_dtor_for_sig
 from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info, ir_inline_maps_trace_enabled
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_result_reg_call, ir_take_result_pair, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
 from ir_test_emit import ir_emit_assert, ir_emit_assert_eq
 from ir_lower_data import IrFusedMapKey, ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_expr_list_pinned, ir_emit_fused_boxed_map_store, ir_emit_inline_map_insert, ir_emit_inline_map_replace, ir_emit_owned_branch_value_with, ir_emit_struct_positional_init, ir_emit_variant_construction, ir_fused_search_args, ir_is_std_byte_buffer_impl_name, ir_match_fused_map_key, ir_match_fused_map_key_for_write, ir_release_expr_list_from, ir_static_struct_init_call, ir_string_part_inline_int_expr
+
+fn ir_emit_int_const(val_str: String) -> Int:
+    r := ir_reg()
+    ir_emit("iconst {r} {val_str}")
+    return r
+
+# Return an optional scalar integer result: zero-allocation pair when consumed directly
+# by if-let/unwrap_or/match/.value()/?, or a standard optional shell otherwise.
+fn ir_emit_opt_int_result(idx: Int, flag_r: Int, val_r: Int) -> Int:
+    if idx == ir_opt_pair_consumed_idx:
+        ir_opt_pair_consumed_idx = -1
+        virt_r := ir_reg()
+        ir_opt_pair_flag_regs.insert(virt_r, flag_r)
+        ir_opt_pair_val_regs.insert(virt_r, val_r)
+        ir_opt_pair_kinds.insert(virt_r, "")
+        return virt_r
+    tmp := ir_new_temp_name("chk_opt")
+    ir_emit("store {tmp} {ir_emit_optional_none_value()}")
+    some_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {flag_r} {some_l} {done_l}")
+    ir_emit_label(some_l)
+    shell_r := ir_emit_optional_some_value(val_r)
+    ir_emit("store {tmp} {shell_r}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {tmp}")
+    return out_r
+
+fn ir_int_type_is_unsigned(tid: Int) -> Bool:
+    return tid == TID_UINT or tid == TID_UINT8 or tid == TID_UINT16 or tid == TID_UINT32 or tid == TID_UINT64
+
+fn ir_int_type_min_str(tid: Int) -> String:
+    if tid == TID_INT8:
+        return "-128"
+    if tid == TID_INT16:
+        return "-32768"
+    if tid == TID_INT32:
+        return "-2147483648"
+    if ir_int_type_is_unsigned(tid):
+        return "0"
+    return "-9223372036854775808"
+
+fn ir_int_type_max_str(tid: Int) -> String:
+    if tid == TID_INT8:
+        return "127"
+    if tid == TID_INT16:
+        return "32767"
+    if tid == TID_INT32:
+        return "2147483647"
+    if tid == TID_UINT8:
+        return "255"
+    if tid == TID_UINT16:
+        return "65535"
+    if tid == TID_UINT32:
+        return "4294967295"
+    if tid == TID_UINT or tid == TID_UINT64:
+        return "-1"
+    return "9223372036854775807"
+
+fn ir_is_checked_or_saturating_int_method(mname: String) -> Bool:
+    return ["saturating_add", "saturating_sub", "saturating_mul", "saturating_neg", "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "checked_neg"].contains(mname)
+
+# Lower saturating_* and checked_* methods across all signed/unsigned integer widths
+# using inline Pith IR (zero FFI calls, zero allocation when consumed via opt-pair).
+fn ir_emit_checked_or_saturating_int_method(idx: Int, node: Node, mname: String, recv_tid: Int, hooks: IrEmitHooks) -> Int:
+    is_unsigned := ir_int_type_is_unsigned(recv_tid)
+    width := ir_narrow_int_bit_width(recv_tid)
+    min_str := ir_int_type_min_str(recv_tid)
+    max_str := ir_int_type_max_str(recv_tid)
+    a_r := hooks.emit_expr(node.children[0])
+
+    if mname == "saturating_neg" or mname == "checked_neg":
+        min_r := ir_emit_int_const(min_str)
+        zero_r := ir_zero_reg()
+        neg_r := ir_reg()
+        ir_emit("sub {neg_r} {zero_r} {a_r}")
+        if mname == "checked_neg":
+            ok_r := ir_reg()
+            ir_emit("neq {ok_r} {a_r} {min_r}")
+            return ir_emit_opt_int_result(idx, ok_r, neg_r)
+        is_min := ir_reg()
+        ir_emit("eq {is_min} {a_r} {min_r}")
+        tmp := ir_new_temp_name("sat_neg")
+        ir_emit("store {tmp} {neg_r}")
+        ov_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {is_min} {ov_l} {done_l}")
+        ir_emit_label(ov_l)
+        ir_emit("store {tmp} {ir_emit_int_const(max_str)}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(done_l)
+        out_r := ir_reg()
+        ir_emit("load {out_r} {tmp}")
+        return out_r
+
+    b_r := hooks.emit_expr(ir_method_call_arg_expr(node, 0))
+
+    if mname == "checked_div" or mname == "checked_rem":
+        zero_r := ir_zero_reg()
+        slot_ok := ir_new_temp_name("chk_div_ok")
+        slot_val := ir_new_temp_name("chk_div_val")
+        ir_emit("store {slot_ok} {zero_r}")
+        ir_emit("store {slot_val} {zero_r}")
+        nz_r := ir_reg()
+        ir_emit("neq {nz_r} {b_r} {zero_r}")
+        mut guard_r := nz_r
+        if not is_unsigned:
+            min_r := ir_emit_int_const(min_str)
+            neg1_r := ir_emit_int_const("-1")
+            a_min := ir_reg()
+            ir_emit("eq {a_min} {a_r} {min_r}")
+            b_neg1 := ir_reg()
+            ir_emit("eq {b_neg1} {b_r} {neg1_r}")
+            is_ov := ir_reg()
+            ir_emit("and {is_ov} {a_min} {b_neg1}")
+            not_ov := ir_reg()
+            ir_emit("eq {not_ov} {is_ov} {zero_r}")
+            both := ir_reg()
+            ir_emit("and {both} {nz_r} {not_ov}")
+            guard_r = both
+        ok_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {guard_r} {ok_l} {done_l}")
+        ir_emit_label(ok_l)
+        op := if is_unsigned: (if mname == "checked_div": "udiv" else: "urem") else: (if mname == "checked_div": "div" else: "mod")
+        q_r := ir_reg()
+        ir_emit("{op} {q_r} {a_r} {b_r}")
+        ir_emit("store {slot_val} {q_r}")
+        ir_emit("store {slot_ok} {ir_emit_int_const("1")}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(done_l)
+        ok_r := ir_reg()
+        ir_emit("load {ok_r} {slot_ok}")
+        val_r := ir_reg()
+        ir_emit("load {val_r} {slot_val}")
+        return ir_emit_opt_int_result(idx, ok_r, val_r)
+
+    is_checked := mname.starts_with("checked_")
+    base_op := if is_checked: mname.replace("checked_", "") else: mname.replace("saturating_", "")
+
+    # Narrow integer widths (8/16/32-bit) compute exact results in 64 bits and range-check.
+    if width < 64:
+        if is_unsigned and base_op == "sub":
+            raw_r := ir_reg()
+            ir_emit("sub {raw_r} {a_r} {b_r}")
+            ok_r := ir_reg()
+            ir_emit("ugte {ok_r} {a_r} {b_r}")
+            if is_checked:
+                return ir_emit_opt_int_result(idx, ok_r, raw_r)
+            tmp := ir_new_temp_name("sat_usub")
+            ir_emit("store {tmp} {ir_zero_reg()}")
+            ok_l := ir_label()
+            done_l := ir_label()
+            ir_emit("brif {ok_r} {ok_l} {done_l}")
+            ir_emit_label(ok_l)
+            ir_emit("store {tmp} {raw_r}")
+            ir_emit("jmp {done_l}")
+            ir_emit_label(done_l)
+            out_r := ir_reg()
+            ir_emit("load {out_r} {tmp}")
+            return out_r
+        raw_r := ir_reg()
+        ir_emit("{base_op} {raw_r} {a_r} {b_r}")
+        max_r := ir_emit_int_const(max_str)
+        if is_unsigned:
+            # UInt8/16/32 add and mul never overflow unsigned 64-bit.
+            ok_r := ir_reg()
+            ir_emit("ulte {ok_r} {raw_r} {max_r}")
+            if is_checked:
+                return ir_emit_opt_int_result(idx, ok_r, raw_r)
+            tmp := ir_new_temp_name("sat_u")
+            ir_emit("store {tmp} {max_r}")
+            ok_l := ir_label()
+            done_l := ir_label()
+            ir_emit("brif {ok_r} {ok_l} {done_l}")
+            ir_emit_label(ok_l)
+            ir_emit("store {tmp} {raw_r}")
+            ir_emit("jmp {done_l}")
+            ir_emit_label(done_l)
+            out_r := ir_reg()
+            ir_emit("load {out_r} {tmp}")
+            return out_r
+        min_r := ir_emit_int_const(min_str)
+        if is_checked:
+            lo_ok := ir_reg()
+            ir_emit("gte {lo_ok} {raw_r} {min_r}")
+            hi_ok := ir_reg()
+            ir_emit("lte {hi_ok} {raw_r} {max_r}")
+            ok_r := ir_reg()
+            ir_emit("and {ok_r} {lo_ok} {hi_ok}")
+            return ir_emit_opt_int_result(idx, ok_r, raw_r)
+        tmp := ir_new_temp_name("sat_s")
+        ir_emit("store {tmp} {raw_r}")
+        too_lo := ir_reg()
+        ir_emit("lt {too_lo} {raw_r} {min_r}")
+        lo_l := ir_label()
+        chk_hi_l := ir_label()
+        hi_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {too_lo} {lo_l} {chk_hi_l}")
+        ir_emit_label(lo_l)
+        ir_emit("store {tmp} {min_r}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(chk_hi_l)
+        too_hi := ir_reg()
+        ir_emit("gt {too_hi} {raw_r} {max_r}")
+        ir_emit("brif {too_hi} {hi_l} {done_l}")
+        ir_emit_label(hi_l)
+        ir_emit("store {tmp} {max_r}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(done_l)
+        out_r := ir_reg()
+        ir_emit("load {out_r} {tmp}")
+        return out_r
+
+    # 64-bit unsigned (UInt / UInt64)
+    if is_unsigned:
+        if base_op == "add":
+            sum_r := ir_reg()
+            ir_emit("add {sum_r} {a_r} {b_r}")
+            ok_r := ir_reg()
+            ir_emit("ugte {ok_r} {sum_r} {a_r}")
+            if is_checked:
+                return ir_emit_opt_int_result(idx, ok_r, sum_r)
+            tmp := ir_new_temp_name("sat_u64_add")
+            ir_emit("store {tmp} {ir_emit_int_const(max_str)}")
+            ok_l := ir_label()
+            done_l := ir_label()
+            ir_emit("brif {ok_r} {ok_l} {done_l}")
+            ir_emit_label(ok_l)
+            ir_emit("store {tmp} {sum_r}")
+            ir_emit("jmp {done_l}")
+            ir_emit_label(done_l)
+            out_r := ir_reg()
+            ir_emit("load {out_r} {tmp}")
+            return out_r
+        if base_op == "sub":
+            diff_r := ir_reg()
+            ir_emit("sub {diff_r} {a_r} {b_r}")
+            ok_r := ir_reg()
+            ir_emit("ugte {ok_r} {a_r} {b_r}")
+            if is_checked:
+                return ir_emit_opt_int_result(idx, ok_r, diff_r)
+            tmp := ir_new_temp_name("sat_u64_sub")
+            ir_emit("store {tmp} {ir_zero_reg()}")
+            ok_l := ir_label()
+            done_l := ir_label()
+            ir_emit("brif {ok_r} {ok_l} {done_l}")
+            ir_emit_label(ok_l)
+            ir_emit("store {tmp} {diff_r}")
+            ir_emit("jmp {done_l}")
+            ir_emit_label(done_l)
+            out_r := ir_reg()
+            ir_emit("load {out_r} {tmp}")
+            return out_r
+        # 64-bit unsigned mul: a == 0 => 0; else prod = a * b, ok iff udiv(prod, a) == b.
+        zero_r := ir_zero_reg()
+        prod_r := ir_reg()
+        ir_emit("mul {prod_r} {a_r} {b_r}")
+        slot_ok := ir_new_temp_name("chk_umul_ok")
+        ir_emit("store {slot_ok} {ir_emit_int_const("1")}")
+        nz_r := ir_reg()
+        ir_emit("neq {nz_r} {a_r} {zero_r}")
+        chk_l := ir_label()
+        after_l := ir_label()
+        ir_emit("brif {nz_r} {chk_l} {after_l}")
+        ir_emit_label(chk_l)
+        q_r := ir_reg()
+        ir_emit("udiv {q_r} {prod_r} {a_r}")
+        eq_r := ir_reg()
+        ir_emit("eq {eq_r} {q_r} {b_r}")
+        ir_emit("store {slot_ok} {eq_r}")
+        ir_emit("jmp {after_l}")
+        ir_emit_label(after_l)
+        ok_r := ir_reg()
+        ir_emit("load {ok_r} {slot_ok}")
+        if is_checked:
+            return ir_emit_opt_int_result(idx, ok_r, prod_r)
+        tmp := ir_new_temp_name("sat_u64_mul")
+        ir_emit("store {tmp} {ir_emit_int_const(max_str)}")
+        ok_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {ok_r} {ok_l} {done_l}")
+        ir_emit_label(ok_l)
+        ir_emit("store {tmp} {prod_r}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(done_l)
+        out_r := ir_reg()
+        ir_emit("load {out_r} {tmp}")
+        return out_r
+
+    # 64-bit signed (Int / Int64)
+    zero_r := ir_zero_reg()
+    if base_op == "add" or base_op == "sub":
+        raw_r := ir_reg()
+        ir_emit("{base_op} {raw_r} {a_r} {b_r}")
+        t1 := ir_reg()
+        t2 := ir_reg()
+        if base_op == "add":
+            ir_emit("bxor {t1} {a_r} {raw_r}")
+            ir_emit("bxor {t2} {b_r} {raw_r}")
+        else:
+            ir_emit("bxor {t1} {a_r} {b_r}")
+            ir_emit("bxor {t2} {a_r} {raw_r}")
+        t3 := ir_reg()
+        ir_emit("band {t3} {t1} {t2}")
+        if is_checked:
+            ok_r := ir_reg()
+            ir_emit("gte {ok_r} {t3} {zero_r}")
+            return ir_emit_opt_int_result(idx, ok_r, raw_r)
+        ov_r := ir_reg()
+        ir_emit("lt {ov_r} {t3} {zero_r}")
+        tmp := ir_new_temp_name("sat_i64")
+        ir_emit("store {tmp} {raw_r}")
+        ov_l := ir_label()
+        neg_l := ir_label()
+        pos_l := ir_label()
+        done_l := ir_label()
+        ir_emit("brif {ov_r} {ov_l} {done_l}")
+        ir_emit_label(ov_l)
+        a_neg := ir_reg()
+        ir_emit("lt {a_neg} {a_r} {zero_r}")
+        ir_emit("brif {a_neg} {neg_l} {pos_l}")
+        ir_emit_label(neg_l)
+        ir_emit("store {tmp} {ir_emit_int_const(min_str)}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(pos_l)
+        ir_emit("store {tmp} {ir_emit_int_const(max_str)}")
+        ir_emit("jmp {done_l}")
+        ir_emit_label(done_l)
+        out_r := ir_reg()
+        ir_emit("load {out_r} {tmp}")
+        return out_r
+
+    # 64-bit signed mul: guard a == 0 and (a == -1 && b == INT64_MIN) before dividing.
+    prod_r := ir_reg()
+    ir_emit("mul {prod_r} {a_r} {b_r}")
+    slot_ok := ir_new_temp_name("chk_imul_ok")
+    ir_emit("store {slot_ok} {ir_emit_int_const("1")}")
+    nz_r := ir_reg()
+    ir_emit("neq {nz_r} {a_r} {zero_r}")
+    nz_l := ir_label()
+    min_ov_l := ir_label()
+    div_l := ir_label()
+    after_l := ir_label()
+    ir_emit("brif {nz_r} {nz_l} {after_l}")
+    ir_emit_label(nz_l)
+    neg1_r := ir_emit_int_const("-1")
+    min_r := ir_emit_int_const(min_str)
+    a_neg1 := ir_reg()
+    ir_emit("eq {a_neg1} {a_r} {neg1_r}")
+    b_min := ir_reg()
+    ir_emit("eq {b_min} {b_r} {min_r}")
+    special_ov := ir_reg()
+    ir_emit("and {special_ov} {a_neg1} {b_min}")
+    ir_emit("brif {special_ov} {min_ov_l} {div_l}")
+    ir_emit_label(min_ov_l)
+    ir_emit("store {slot_ok} {zero_r}")
+    ir_emit("jmp {after_l}")
+    ir_emit_label(div_l)
+    q_r := ir_reg()
+    ir_emit("div {q_r} {prod_r} {a_r}")
+    eq_r := ir_reg()
+    ir_emit("eq {eq_r} {q_r} {b_r}")
+    ir_emit("store {slot_ok} {eq_r}")
+    ir_emit("jmp {after_l}")
+    ir_emit_label(after_l)
+    ok_r := ir_reg()
+    ir_emit("load {ok_r} {slot_ok}")
+    if is_checked:
+        return ir_emit_opt_int_result(idx, ok_r, prod_r)
+    tmp := ir_new_temp_name("sat_i64_mul")
+    ir_emit("store {tmp} {prod_r}")
+    ov_l := ir_label()
+    neg_l := ir_label()
+    pos_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {ok_r} {done_l} {ov_l}")
+    ir_emit_label(ov_l)
+    sign_r := ir_reg()
+    ir_emit("bxor {sign_r} {a_r} {b_r}")
+    is_neg := ir_reg()
+    ir_emit("lt {is_neg} {sign_r} {zero_r}")
+    ir_emit("brif {is_neg} {neg_l} {pos_l}")
+    ir_emit_label(neg_l)
+    ir_emit("store {tmp} {ir_emit_int_const(min_str)}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(pos_l)
+    ir_emit("store {tmp} {ir_emit_int_const(max_str)}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(done_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {tmp}")
+    return out_r
+
+# Lower Float.to_int_checked() -> Int? using ordered IEEE-754 range checks before
+# calling pith_float_to_int so NaN, +/-Inf, and out-of-range values return none.
+fn ir_emit_float_to_int_checked(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
+    f_r := hooks.emit_expr(node.children[0])
+    lo_r := ir_reg()
+    ir_emit("fconst {lo_r} -9223372036854775808.0")
+    hi_r := ir_reg()
+    ir_emit("fconst {hi_r} 9223372036854775808.0")
+    ge_lo := ir_reg()
+    ir_emit("fgte {ge_lo} {f_r} {lo_r}")
+    lt_hi := ir_reg()
+    ir_emit("flt {lt_hi} {f_r} {hi_r}")
+    ok_r := ir_reg()
+    ir_emit("and {ok_r} {ge_lo} {lt_hi}")
+    slot_val := ir_new_temp_name("f2i_chk")
+    ir_emit("store {slot_val} {ir_zero_reg()}")
+    ok_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {ok_r} {ok_l} {done_l}")
+    ir_emit_label(ok_l)
+    conv_r := ir_reg()
+    ir_emit_call1(conv_r, "pith_float_to_int", "int", f_r)
+    ir_emit("store {slot_val} {conv_r}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(done_l)
+    val_r := ir_reg()
+    ir_emit("load {val_r} {slot_val}")
+    return ir_emit_opt_int_result(idx, ok_r, val_r)
 
 fn ir_emit_bits_mask(val_r: Int, mask: String) -> Int:
     m_r := ir_reg()
@@ -260,21 +686,47 @@ fn ir_end_map_method(mname: String, exprs: List[Int], regs: List[Int], pins: Lis
     if mname != "remove" and mname != "insert" and not ir_expr_is_borrowed(exprs[0]):
         ir_rc_release_reg(regs[0], "struct")
 
-# fuse fallible `m[s.substring(a, b)]` / `m[buf.string()]` / `m[bytes.slice(b, a, e)]`
-# directly into a zero-copy search, returning a virtual opt register or -1.
-pub fn ir_try_emit_fused_map_index_propagate(node: Node, obj_r: Int, keyed_type: String, pay_kind: String, hooks: IrEmitHooks) -> Int:
-    if pay_kind.len() == 0 or (keyed_type != "map" and keyed_type != "map_bytes"):
-        return -1
-    key := ir_match_fused_map_key(node.children[1], keyed_type == "map_bytes")
-    if key.search == "":
-        return -1
-    mut pins: List[String] := []
-    regs := ir_emit_expr_list_pinned(key.parts, pins, hooks)
-    args := ir_fused_search_args(key, obj_r, regs)
-    pair_r := ir_emit_opt_pair_call(key.search, pay_kind, "", args.len(), ir_join_arg_regs(args))
-    ir_release_expr_list_from(key.parts, regs, 0)
-    ir_unpin_args(regs, pins)
-    return pair_r
+# `bytes.get(i)`: returns Some(byte) when 0 <= i < len, or none.
+fn ir_emit_bytes_get_opt(node: Node, hooks: IrEmitHooks) -> Int:
+    recv_idx := node.children[0]
+    arg_idx := ir_method_call_arg_expr(node, 0)
+    b_r := hooks.emit_expr(recv_idx)
+    owned_b := not ir_expr_is_borrowed(recv_idx)
+    mut pin := ""
+    if owned_b:
+        ir_inflight_push(b_r, "bytes")
+    else:
+        pin = ir_pin_inflight(recv_idx, b_r, not ir_subtree_keeps_storage(arg_idx, none))
+    idx_r := hooks.emit_expr(arg_idx)
+    if owned_b:
+        ir_inflight_drop(b_r)
+    tmp := ir_new_temp_name("bytes_get")
+    ir_emit("store {tmp} {ir_emit_optional_none_value()}")
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "bytes_len", "int", b_r)
+    zero_r := ir_zero_reg()
+    lo_ok := ir_reg()
+    ir_emit("gte {lo_ok} {idx_r} {zero_r}")
+    hi_ok := ir_reg()
+    ir_emit("lt {hi_ok} {idx_r} {len_r}")
+    ok_r := ir_reg()
+    ir_emit("and {ok_r} {lo_ok} {hi_ok}")
+    hit_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {ok_r} {hit_l} {done_l}")
+    ir_emit_label(hit_l)
+    byte_r := ir_reg()
+    ir_emit_call2(byte_r, "bytes_get", "int", b_r, idx_r)
+    shell_r := ir_emit_optional_some_value(byte_r)
+    ir_emit("store {tmp} {shell_r}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(done_l)
+    if owned_b:
+        ir_rc_release_reg(b_r, "bytes")
+    ir_unpin_inflight(b_r, pin)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {tmp}")
+    return out_r
 
 # `buf.write_string_utf8(n.to_string())` for a number is a call of `write_number` in std.bytes,
 # which makes no text and never fails. `impl_name` is the symbol of the method.
@@ -962,6 +1414,14 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
             byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
             if byte_r >= 0:
                 return byte_r
+        if callee.name == "debug" and node.children.len() == 2 and not ir_is_declared_callable("debug"):
+            dbg_arg := ir_call_arg_expr_index(node.children[1])
+            if ir_is_array(dbg_arg):
+                in_use := ir_use_struct_of(dbg_arg, [], hooks)
+                arr_r := hooks.emit_expr(dbg_arg)
+                out_r := ir_emit_debug_value(arr_r, c_get_expr_type(dbg_arg), ir_zero_reg())
+                ir_end_struct_use(dbg_arg, in_use)
+                return out_r
         higher_order_r := ir_emit_higher_order_list_call(idx, node, callee.name, hooks)
         if higher_order_r >= 0:
             return higher_order_r
@@ -993,6 +1453,9 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
             assert_r = ir_emit_assert_eq(node, arg_regs, true)
         elif callee.name == "assert_ne" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_ne"):
             assert_r = ir_emit_assert_eq(node, arg_regs, false)
+        elif callee.name == "debug" and arg_regs.len() == 1 and not ir_is_declared_callable("debug"):
+            dbg_expr := ir_call_arg_expr_index(node.children[1])
+            assert_r = ir_emit_debug_value(arg_regs[0], c_get_expr_type(dbg_expr), ir_zero_reg())
     if assert_r >= 0:
         ir_release_owned_args(node, 1, arg_regs)
         ir_unpin_args(arg_regs, arg_pins)
@@ -1116,8 +1579,27 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
         recv_tid := c_get_expr_type(node.children[0])
         if recv_tid >= 0:
             recv_info := get_type_info(recv_tid)
+            if (mname == "debug" or mname == "hash") and node.children.len() == 1 and ir_lookup_impl_method_name(get_type_name(recv_tid), mname) == "" and not (recv_info.kind == TypeKind.Struct and recv_info.fields.contains(mname)):
+                if recv_info.kind == TypeKind.Array:
+                    in_use := ir_use_struct_of(node.children[0], [], hooks)
+                    arr_r := hooks.emit_expr(node.children[0])
+                    out_r := ir_emit_debug_value(arr_r, recv_tid, ir_zero_reg())
+                    ir_end_struct_use(node.children[0], in_use)
+                    return out_r
+                obj_r := hooks.emit_expr(node.children[0])
+                out_r := if mname == "debug": ir_emit_debug_value(obj_r, recv_tid, ir_zero_reg()) else: ir_emit_hash_value(obj_r, recv_tid)
+                ir_release_fresh_operand(node.children[0], obj_r)
+                return out_r
             if recv_info.kind == TypeKind.Array:
-                # the checker lets through `len()` and `to_list()`
+                # the checker lets through `len()`, `to_list()`, and `get(i)`
+                if mname == "get":
+                    arg_idx := ir_method_call_arg_expr(node, 0)
+                    in_use := ir_use_struct_of(node.children[0], [arg_idx], hooks)
+                    array_r := hooks.emit_expr(node.children[0])
+                    idx_r := hooks.emit_expr(arg_idx)
+                    r := ir_emit_array_get(array_r, idx_r, recv_tid)
+                    ir_end_struct_use(node.children[0], in_use)
+                    return r
                 in_use := ir_use_struct_of(node.children[0], [], hooks)
                 array_r := hooks.emit_expr(node.children[0])
                 r := if mname == "len": ir_emit_int_literal_text(recv_info.length.to_string()) else: ir_emit_array_list(array_r, recv_tid)
@@ -1127,6 +1609,8 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 return ir_emit_pointer_method(idx, node, mname, hooks)
             if mname == "pointer" and (recv_tid == TID_STRING or recv_tid == TID_BYTES):
                 return ir_emit_address_of(recv_tid, hooks.emit_expr(node.children[0]))
+            if mname == "get" and recv_tid == TID_BYTES:
+                return ir_emit_bytes_get_opt(node, hooks)
             if is_integer_type(recv_tid) and (mname == "wrapping_add" or mname == "wrapping_sub" or mname == "wrapping_mul"):
                 # the plain op wraps at 64 bits, and a narrow type then
                 # wraps into its own range
@@ -1135,6 +1619,10 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 out_r := ir_reg()
                 ir_emit_simple_binary(out_r, mname.replace("wrapping_", ""), obj_r, arg_r)
                 return ir_wrap_to_tid(recv_tid, out_r)
+            if is_integer_type(recv_tid) and ir_is_checked_or_saturating_int_method(mname):
+                return ir_emit_checked_or_saturating_int_method(idx, node, mname, recv_tid, hooks)
+            if recv_tid == TID_FLOAT and mname == "to_int_checked" and node.children.len() == 1:
+                return ir_emit_float_to_int_checked(idx, node, hooks)
             if mname == "to_int" and is_integer_type(recv_tid):
                 obj_r := hooks.emit_expr(node.children[0])
                 if recv_tid != TID_UINT and recv_tid != TID_UINT64:
@@ -1593,6 +2081,11 @@ fn ir_emit_inline_map_get_or(node: Node, mname: String, minfo: IrInlineMapInfo, 
     ir_end_map_method(mname, exprs.slice(0, 2), regs, pins)
     return r
 
+fn ir_skey_method_takes_key(mname: String) -> Bool:
+    return match mname:
+        "contains_key" | "get" | "get_default" | "get_or_insert" | "insert" | "replace" | "remove" | "take" | "pop" | "add" | "contains" => true
+        _ => false
+
 # the general method dispatch: self-hosted list builtins, closure-typed struct
 # fields, and ordinary impl/builtin methods with ARC bookkeeping.
 fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
@@ -1659,6 +2152,15 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
         call_args.remove(1)
     elif emit_name == "pith_list_get_opt" and mname != "get":
         call_args.push(ir_emit_end_index(obj_r, mname))
+    elif not impl_dispatch and (obj_type == "map_skey" or obj_type == "set_skey") and arg_regs.len() >= 1 and ir_skey_method_takes_key(mname):
+        coll_tid := c_get_expr_type(node.children[0])
+        coll_info := get_type_info(coll_tid)
+        key_tid := if coll_info.kind == TypeKind.Map: coll_info.key_type else: coll_info.inner
+        (h_r, eq_r) := ir_emit_skey_hash_and_eq(arg_regs[0], key_tid)
+        if mname == "insert" or mname == "replace" or mname == "get_or_insert" or mname == "add":
+            ir_emit_share_into(obj_r, arg_regs[0], "struct")
+        call_args.push(h_r)
+        call_args.push(eq_r)
     mut call_arg_text := ir_join_arg_regs(call_args)
     mut call_arg_count := call_args.len()
     if store_spec.store_tag_r >= 0:

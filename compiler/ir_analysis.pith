@@ -802,7 +802,7 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
         return false
     info := get_type_info(tid)
     k := info.kind
-    if k == TypeKind.Primitive or k == TypeKind.Set:
+    if k == TypeKind.Primitive:
         return false
     # an interface value or closure can hide a Drop-implementing concrete type
     # defined in another module.
@@ -825,7 +825,7 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
                 if ir_tid_may_drop_walk(vtid, visited):
                     return true
         return false
-    if k == TypeKind.Optional or k == TypeKind.List or k == TypeKind.Channel or k == TypeKind.Task:
+    if k == TypeKind.Optional or k == TypeKind.List or k == TypeKind.Set or k == TypeKind.Channel or k == TypeKind.Task:
         return ir_tid_may_drop_walk(info.inner, visited)
     if k == TypeKind.Map:
         return ir_tid_may_drop_walk(info.value_type, visited) or ir_tid_may_drop_walk(info.key_type, visited)
@@ -1040,13 +1040,13 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
         if recv_tid == TID_POINTER:
             return ["load", "store", "address", "is_null", "offset"].contains(name)
         if rk == TypeKind.Array:
-            return name == "len" or name == "to_list"
+            return name == "len" or name == "to_list" or name == "get"
     if recv_type == "string":
         return ["len", "is_empty", "trim", "to_upper", "to_lower", "to_string", "contains", "starts_with", "ends_with", "index_of", "last_index_of", "index_of_any", "split", "split_exact", "split_once", "strip_prefix", "strip_suffix", "substring", "replace", "repeat", "pad_left", "pad_right", "chars", "get", "pointer"].contains(name)
     if recv_type == "int":
-        return ["to_string", "to_float", "to_int", "trailing_zeros", "leading_zeros", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_int8", "wrapping_int16", "wrapping_int32", "wrapping_int64", "wrapping_uint8", "wrapping_uint16", "wrapping_uint32", "wrapping_uint64", "wrapping_uint"].contains(name)
+        return ["to_string", "to_float", "to_int", "trailing_zeros", "leading_zeros", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_int8", "wrapping_int16", "wrapping_int32", "wrapping_int64", "wrapping_uint8", "wrapping_uint16", "wrapping_uint32", "wrapping_uint64", "wrapping_uint", "saturating_add", "saturating_sub", "saturating_mul", "saturating_neg", "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "checked_neg"].contains(name)
     if recv_type == "float":
-        return ["to_string", "to_int", "is_nan", "is_infinite", "is_finite", "to_bits"].contains(name)
+        return ["to_string", "to_int", "to_int_checked", "is_nan", "is_infinite", "is_finite", "to_bits"].contains(name)
     if recv_type == "bool":
         return name == "to_string"
     if recv_type.starts_with("list"):

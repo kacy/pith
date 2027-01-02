@@ -107,9 +107,8 @@ fn side_effect_key():
     m.insert(noisy_key(), m[noisy_key()] + 1)
     print("side effect key: {m["n"]}")
 
-# inside a `T!` function `m[k]` propagates a missing key to the caller. The
-# fused call aborts instead, so the update must stay unfused here, and a miss
-# has to come back as a failed result the caller can catch.
+# inside a `T!` function `m[k]` traps on a missing key the same way it does
+# outside `T!`, so fused updates work uniformly without inserting missing keys.
 fn add_in_result_fn(mut m: Map[String, Int], key: String, delta: Int) -> Int!:
     m.insert(key, m[key] + delta)
     return m[key]
@@ -118,7 +117,10 @@ fn result_fn_update():
     mut m: Map[String, Int] := {}
     m.insert("a", 4)
     hit := add_in_result_fn(m, "a", 6) catch 0 - 1
-    miss := add_in_result_fn(m, "absent", 1) catch 0 - 1
+    miss_err := isolate_call(fn():
+        _r := add_in_result_fn(m, "absent", 1)
+    )
+    miss := if miss_err != "": 0 - 1 else: 0
     print("result fn: {hit} {miss} {m.len()}")
 
 fn main():

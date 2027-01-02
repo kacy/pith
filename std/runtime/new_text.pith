@@ -312,6 +312,60 @@ pub fn string_substring(text: String, start: Int, end: Int) -> String:
         return text
     return unsafe pith_string_copy(ptr.offset(lo), size)
 
+# quote a string for debug output, escaping control bytes, quotes, and backslashes.
+pub fn debug_quote_string(text: String) -> String:
+    n := text.len()
+    ptr := text.pointer()
+    # worst case: every byte becomes `\xHH` (4 bytes), plus 2 quotes
+    out := unsafe pith_string_new(n * 4 + 2)
+    dst := out.pointer()
+    hex := "0123456789abcdef".pointer()
+    mut pos := 0
+    unsafe dst.store[UInt8](UInt8(34), pos)
+    pos += 1
+    for i in 0..n:
+        b := unsafe ptr.load[UInt8](i).to_int()
+        if b == 34:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(34), pos + 1)
+            pos += 2
+        elif b == 92:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(92), pos + 1)
+            pos += 2
+        elif b == 10:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(110), pos + 1)
+            pos += 2
+        elif b == 13:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(114), pos + 1)
+            pos += 2
+        elif b == 9:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(116), pos + 1)
+            pos += 2
+        elif b == 0:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(48), pos + 1)
+            pos += 2
+        elif b < 32 or b == 127:
+            unsafe dst.store[UInt8](UInt8(92), pos)
+            unsafe dst.store[UInt8](UInt8(120), pos + 1)
+            unsafe dst.store[UInt8](hex.load[UInt8](bit_shr(b, 4)), pos + 2)
+            unsafe dst.store[UInt8](hex.load[UInt8](bit_and(b, 15)), pos + 3)
+            pos += 4
+        else:
+            unsafe dst.store[UInt8](UInt8(b), pos)
+            pos += 1
+    unsafe dst.store[UInt8](UInt8(34), pos)
+    pos += 1
+    return unsafe pith_string_copy(dst, pos)
+
+# format a Bytes value for debug output as "Bytes(len=N)".
+pub fn debug_bytes_text(data: Bytes) -> String:
+    return "Bytes(len={data.len()})"
+
 test "replace handles overlaps, growth, shrinking, and multibyte text":
     assert_eq("abc".replace("", "x"), "abc")
     assert_eq("".replace("", "x"), "")

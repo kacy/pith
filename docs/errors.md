@@ -350,14 +350,14 @@ error[E217]: operator + joins a String with another String, got Int
   fix: put the value in the text, as in "{value}"
 ```
 
-`==` and `!=` on a list, map or set report here too. On a collection they
-would compare the handles rather than the contents:
+`==` and `!=` on a list, map, or set compare contents recursively and report `E217`
+only when an element or value type does not support structural equality (for example,
+a struct without `@derive(Eq)`, a closure, a channel, or an interface value):
 
 ```
-error[E217]: operator == is not defined on a list: it would compare identity, not contents
+error[E217]: operator == on List[Item] requires structural equality: struct Item does not derive Eq; add @derive(Eq) to struct Item
   4 |     print("{a == b}")
                ^
-  fix: compare the contents with `lists_equal(a, b)` from std.collections, or `assert_eq(a, b)` in a test
 ```
 
 Indexing an `Optional` or `Result` directly without unwrapping it first also
@@ -405,9 +405,12 @@ error[E219]: sort requires a list of String, number or Bool elements, got List[P
                        ^
 ```
 
-`json.decode` and the other decoders report here when they can't make the struct you
-ask for, and `json.encode_value` when it can't write one. The message names the field.
-`docs/web.md` lists the types a field can have, and `docs/limitations.md` has the rest.
+`json.decode` and the other decoders report here when they can't make the struct or
+enum you ask for, and `json.encode_value` when it can't write one. Invalid `@json(...)`,
+`@derive(...)`, or `@debug(...)` attributes (such as `@derive(Hash)` on a mutable struct
+or a struct containing `Float`, or `@json(skip)` without a default on a decoded field)
+also report `E219`. `docs/web.md` lists the supported JSON types and attributes, and
+`docs/limitations.md` has the rest.
 
 ```
 error[E219]: json.encode_value cannot write User: 'password' is private
@@ -1177,22 +1180,20 @@ error[E253]: a catch block must end with return, fail, continue or break; it pro
 
 ### E254: unhashable set element or map key
 
-A `Set` element or a `Map` key must hash, and a set and a map hash exactly
-three flavors: the int family, `String`, and `Bytes`, which is hashed and
-compared by content. Every other type used to fall into the string flavor
-anyway and misbehave silently. An optional's shell and a list's allocation
-header were read as a C-string, collapsing distinct values into one entry; a
-struct compared raw memory bytes; a plain enum inserted nothing at all; a
-float crashed the process. The type is rejected wherever it is formed: a
-written annotation, an inferred literal, an empty literal's first typed
-store, and a generic instantiation. Store `List[T?]` instead of `Set[T?]`,
-and otherwise key by a string, integer or bytes encoding of the value (an ID
-field for a struct, a serialized form for a tuple). An optional map value
-stays legal; only the key is hashed.
+A `Set` element or a `Map` key must be hashable and deeply immutable. Supported key
+types are integers (including sized integers and `Pointer`), `Bool`, payload-free enums,
+`String`, `Bytes`, and deeply immutable structs or payload-carrying enums with
+`@derive(Eq, Hash)`. Mutable structs, structs containing `Float`, `List`, `Map`, `Set`,
+`weak` fields, or `guard` locks, plain structs without `@derive(Eq, Hash)`, tuples,
+optionals, and collections are rejected wherever the type is formed: a written
+annotation, an inferred literal, an empty literal's first typed store, or a generic
+instantiation. Store `List[T?]` instead of `Set[T?]`, add `@derive(Eq, Hash)` to an
+immutable struct or enum key, or use `SortedMap` / `OrderedMap` from `std.collections`.
+An optional map value stays legal; only the key is hashed.
 
 ```
 error[E254]: an optional cannot be a set element type; store List[T?] or key by the payload instead
-error[E254]: a list cannot be a map key type; a set element and a map key hash int, string and bytes flavors only
+error[E254]: a struct cannot be a map key type: struct Point does not derive Hash; add @derive(Eq, Hash) to struct Point
 ```
 
 ### E260: invalid defer or errdefer

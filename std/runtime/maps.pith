@@ -7,7 +7,7 @@
 # counted. the map takes a count of it, or in an `owned` store, takes the caller's.
 
 from std.runtime.memory import allocate
-from std.runtime.table import TEXT, TEXT_PAIR, WORD, WORD_PAIR, Table, STRUCTS, box_inline_value, clear_table, copy_number_pairs, copy_table, copy_text_pairs, drop_value, inline_entries_of, find_number_inline, find_text_inline, inline_slot_of, insert_number_inline, insert_part_inline, insert_text_inline, key_size_of, learn_kind, list_of_values, new_inline_table, new_table, numbers_of, place_of_number, place_of_part, place_of_text, put_inline, random_bytes_of, random_number_of, random_text_ptr_of, release_value, remove_inline_slot, replace_number, replace_number_inline, replace_part, replace_part_inline, replace_text, replace_text_inline, retain_value, sample_numbers_of, sample_texts_of, scan_bytes_inline_of, scan_bytes_of, scan_numbers_inline_of, scan_numbers_of, scan_texts_inline_of, scan_texts_of, seek_number_inline, seek_text_inline, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
+from std.runtime.table import SKEY_PAIR, TEXT, TEXT_PAIR, WORD, WORD_PAIR, Table, STRUCTS, box_inline_value, clear_table, copy_number_pairs, copy_skey_pairs, copy_table, copy_text_pairs, drop_value, inline_entries_of, find_number_inline, find_text_inline, inline_slot_of, insert_number_inline, insert_part_inline, insert_text_inline, key_size_of, learn_kind, list_of_values, new_inline_table, new_skey_table, new_table, numbers_of, place_of_number, place_of_part, place_of_skey, place_of_text, put_inline, random_bytes_of, random_number_of, random_skey_of, random_text_ptr_of, release_value, remove_inline_slot, replace_number, replace_number_inline, replace_part, replace_part_inline, replace_skey, replace_text, replace_text_inline, retain_value, sample_numbers_of, sample_skeys_of, sample_texts_of, scan_bytes_inline_of, scan_bytes_of, scan_numbers_inline_of, scan_numbers_of, scan_skeys_of, scan_texts_inline_of, scan_texts_of, seek_number_inline, seek_text_inline, skeys_of, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
 from std.runtime.utf8 import is_continuation_byte, split_character
 
 extern "pith":
@@ -17,6 +17,7 @@ extern "pith":
     fn pith_map_has_no_unsigned(key: Int)
     fn pith_map_has_no_text(key: Pointer)
     fn pith_map_has_no_bytes(start: Pointer, count: Int)
+    fn pith_map_has_no_struct_key()
     fn pith_runtime_error(code: Int) -> Int
     fn pith_cstring_len(text: Pointer) -> Int
     fn pith_string_split_error(text: Pointer, lead: Int, width: Int, index: Int, start: Int, end: Int)
@@ -31,6 +32,10 @@ pub fn map_new() -> Table:
 # a map with numbers as its keys.
 pub fn map_new_int() -> Table:
     return new_table(WORD_PAIR)
+
+# a map with struct or boxed-enum keys.
+pub fn map_new_skey() -> Table:
+    return new_skey_table(SKEY_PAIR)
 
 # `map.len()`: how many entries a map has.
 pub fn map_len(map: Table) -> Int:
@@ -716,6 +721,148 @@ pub fn map_entries_bkey(map: Table) -> Entries[Bytes]:
 # the same for a loop that can't drop any of the values.
 pub fn map_entries_bkey_borrowed(map: Table) -> Entries[Bytes]:
     return Entries(map_keys_bkey(map), values_of(map, false))
+
+# ---------------------------------------------------------------
+# Struct and boxed-enum keys
+# ---------------------------------------------------------------
+
+# where the value of a struct or boxed-enum key is, or null.
+pub fn map_find_skey(map: Table, key: Int, hash: Int, eq_fn: Int) -> Pointer:
+    return place_of_skey(map, key, hash, eq_fn, false)
+
+fn found_skey(map: Table, key: Int, hash: Int, eq_fn: Int) -> Pointer:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if place.is_null():
+        unsafe pith_map_has_no_struct_key()
+    return place
+
+# `map.contains_key(skey)`.
+pub fn map_contains_skey(map: Table, key: Int, hash: Int, eq_fn: Int) -> Bool:
+    return not map_find_skey(map, key, hash, eq_fn).is_null()
+
+# `map[skey]`.
+pub fn map_get_skey_strict(map: Table, key: Int, hash: Int, eq_fn: Int) -> Int:
+    return unsafe found_skey(map, key, hash, eq_fn).load[Int]()
+
+# `map.get(skey)`.
+pub fn map_get_skey_opt(map: Table, key: Int, hash: Int, eq_fn: Int) -> Int?:
+    return map_value_opt(map_find_skey(map, key, hash, eq_fn))
+
+# `map.get_default(skey, other)`.
+pub fn map_get_default_skey(map: Table, key: Int, other: Int, hash: Int, eq_fn: Int) -> Int:
+    return value_or(map_find_skey(map, key, hash, eq_fn), other)
+
+# `map[skey] = value` for a value without a count.
+pub fn map_insert_skey(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int):
+    unsafe place_of_skey(map, key, hash, eq_fn, true).store[Int](value)
+
+# `map[skey] = value`, which takes the caller's count of the value.
+pub fn map_insert_skey_owned_kind(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int, kind: Int):
+    learn_kind(map, kind)
+    put(place_of_skey(map, key, hash, eq_fn, true), value, kind)
+
+# `map[skey] = value`.
+pub fn map_insert_skey_kind(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int, kind: Int):
+    retain_value(value, kind)
+    map_insert_skey_owned_kind(map, key, value, hash, eq_fn, kind)
+
+# `map.get_or_insert(skey, value)` for a value without a count.
+pub fn map_get_or_insert_skey(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int) -> Int:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if not place.is_null():
+        return unsafe place.load[Int]()
+    map_insert_skey(map, key, value, hash, eq_fn)
+    return value
+
+# `map.get_or_insert(skey, value)`. the caller keeps its count of the value.
+pub fn map_get_or_insert_skey_kind(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int, kind: Int) -> Int:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if not place.is_null():
+        return unsafe place.load[Int]()
+    map_insert_skey_kind(map, key, value, hash, eq_fn, kind)
+    return value
+
+# `map.replace(skey, value)` for a value without a count.
+pub fn map_replace_skey(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int) -> Int?:
+    return replace_skey(map, key, hash, eq_fn, value)
+
+# `map.replace(skey, value)`, which takes the caller's count of the value.
+pub fn map_replace_skey_owned_kind(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int, kind: Int) -> Int?:
+    learn_kind(map, kind)
+    return replace_skey(map, key, hash, eq_fn, value)
+
+# `map.replace(skey, value)`.
+pub fn map_replace_skey_kind(map: Table, key: Int, value: Int, hash: Int, eq_fn: Int, kind: Int) -> Int?:
+    retain_value(value, kind)
+    return map_replace_skey_owned_kind(map, key, value, hash, eq_fn, kind)
+
+# `map[skey] += more`.
+pub fn map_upsert_add_skey(map: Table, key: Int, more: Int, hash: Int, eq_fn: Int) -> Int:
+    return add_at(found_skey(map, key, hash, eq_fn), more)
+
+# `map[skey] += more`, or false if the map doesn't have the key.
+pub fn map_try_upsert_add_skey(map: Table, key: Int, more: Int, hash: Int, eq_fn: Int) -> Bool:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if place.is_null():
+        return false
+    add_at(place, more)
+    return true
+
+# `map[skey] += more`, or `map[skey] = first` if the map doesn't have the key.
+pub fn map_add_or_insert_skey(map: Table, key: Int, more: Int, first: Int, hash: Int, eq_fn: Int) -> Int:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if not place.is_null():
+        return add_at(place, more)
+    map_insert_skey(map, key, first, hash, eq_fn)
+    return first
+
+# `map.remove(skey)`: nothing happens if the map doesn't have it.
+pub fn map_remove_skey(map: Table, key: Int, hash: Int, eq_fn: Int):
+    map_drop(map, map_find_skey(map, key, hash, eq_fn))
+
+# `map.take(skey)`.
+pub fn map_take_skey(map: Table, key: Int, hash: Int, eq_fn: Int) -> Int:
+    place := map_find_skey(map, key, hash, eq_fn)
+    return if place.is_null(): 0 else: take_value(map, place)
+
+# `map.pop(skey)`.
+pub fn map_pop_skey_opt(map: Table, key: Int, hash: Int, eq_fn: Int) -> Int?:
+    place := map_find_skey(map, key, hash, eq_fn)
+    if place.is_null():
+        return none
+    return take_value(map, place)
+
+# `map.keys()` of a map with struct or boxed-enum keys.
+pub fn map_keys_skey(map: Table) -> List[Int]:
+    return skeys_of(map)
+
+# `map.random_key()` of a map with struct or boxed-enum keys.
+pub fn map_random_key_skey(map: Table) -> Int?:
+    return random_skey_of(map)
+
+# `map.sample_keys(count)` of a map with struct or boxed-enum keys.
+pub fn map_sample_keys_skey(map: Table, count: Int) -> List[Int]:
+    return sample_skeys_of(map, count)
+
+# `map.scan(cursor, count)` of a map with struct or boxed-enum keys.
+pub fn map_scan_skey(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
+    return scan_skeys_of(map, cursor, count, pair_dtor)
+
+fn skey_entries(map: Table, counted: Bool) -> Entries[Int]:
+    if map.len == 0:
+        return Entries([], [])
+    keys := allocate(map.len * WORD)
+    values := allocate(map.len * WORD)
+    unsafe copy_skey_pairs(map, keys, values)
+    return Entries(unsafe pith_value_list(keys, map.len, STRUCTS), list_of_values(map, values, counted))
+
+# the entries of a map with struct or boxed-enum keys.
+pub fn map_entries_skey(map: Table) -> Entries[Int]:
+    return skey_entries(map, true)
+
+# the same for a loop that can't drop any of the values.
+pub fn map_entries_skey_borrowed(map: Table) -> Entries[Int]:
+    return skey_entries(map, false)
 
 # ---------------------------------------------------------------
 # direct slot access and fused updates

@@ -523,6 +523,15 @@ fn ir_variant_needs_dtor(enum_name: String, variant_key: String, tid: Int) -> Bo
             return true
     return false
 
+# attach the destructor for a freshly built boxed enum value, if this variant needs one.
+pub fn ir_emit_attach_variant_dtor(r: Int, enum_name: String, variant_key: String, tid: Int):
+    if ir_variant_needs_dtor(enum_name, variant_key, tid):
+        inst := ir_generic_enum_instance_dtor(enum_name, tid)
+        if inst.len() > 0:
+            ir_emit_set_dtor_sym(r, ir_local_sym("__dtor_" + inst))
+        else:
+            ir_emit_attach_dtor(r, enum_name)
+
 # build a boxed enum value from the registers of its payload, which it takes over: slot 0
 # is the variant tag, and slots 1..n hold this variant's own fields. a variant without
 # fields owns nothing, so it is a constant of the runtime and not an allocation.
@@ -541,12 +550,7 @@ pub fn ir_emit_variant_of(enum_name: String, variant_key: String, payload: List[
     ir_emit("sstore {r} 0 {tag_r}")
     for field_r, i in payload:
         ir_emit("sstore {r} {i + 1} {field_r}")
-    if needs_dtor:
-        inst := ir_generic_enum_instance_dtor(enum_name, tid)
-        if inst.len() > 0:
-            ir_emit_set_dtor_sym(r, ir_local_sym("__dtor_" + inst))
-        else:
-            ir_emit_attach_dtor(r, enum_name)
+    ir_emit_attach_variant_dtor(r, enum_name, variant_key, tid)
     return r
 
 fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:
@@ -1027,11 +1031,9 @@ fn ir_emit_enum_eq_body(sym: String, ename: String, inst_tid: Int):
     ir_emit("endfunc")
 
 # emit non-generic and generic boxed-enum equality helpers together to a fixed
-# point so a non-generic enum holding a generic enum payload (and vice versa)
-# always has its nested helper emitted.
-pub fn ir_emit_all_enum_eq_fns():
-    mut emitted_plain: Map[String, Bool] := {}
-    mut emitted_generic: Map[String, Bool] := {}
+# point, returning true if at least one helper was emitted.
+pub fn ir_emit_enum_eq_pass(emitted_plain: Map[String, Bool], emitted_generic: Map[String, Bool]) -> Bool:
+    mut emitted_any := false
     mut progress := true
     while progress:
         progress = false
@@ -1042,6 +1044,7 @@ pub fn ir_emit_all_enum_eq_fns():
             if not ir_boxed_enums.contains_key(ename) or not ir_enum_variant_lists.contains_key(ename):
                 continue
             progress = true
+            emitted_any = true
             mut enum_tid := -1
             if not has_generic_declaration(ename):
                 cand := lookup_type_id(ename)
@@ -1053,10 +1056,18 @@ pub fn ir_emit_all_enum_eq_fns():
                 continue
             emitted_generic.insert(sym, true)
             progress = true
+            emitted_any = true
             inst_tid := ir_generic_enum_eq_tids[sym]
             ename := ir_struct_base_name(get_type_name(inst_tid))
             if ir_enum_variant_lists.contains_key(ename):
                 ir_emit_enum_eq_body(sym, ename, inst_tid)
+    return emitted_any
+
+# Emit all queued boxed-enum equality helpers for the current module.
+pub fn ir_emit_all_enum_eq_fns():
+    mut emitted_plain: Map[String, Bool] := {}
+    mut emitted_generic: Map[String, Bool] := {}
+    ir_emit_enum_eq_pass(emitted_plain, emitted_generic)
 
 # --- cycle-collector tracer registration -----------------------------------
 

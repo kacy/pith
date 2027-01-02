@@ -4,14 +4,14 @@ from pith_builtins import for_key
 
 FLOAT_RETURNING_FUNCS := "pow,sqrt,floor,ceil,round,to_float,get_float,float_from_bits"
 BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq"
-INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
-STRING_RETURNING_FUNCS := "sha256,pith_json_format_float,chr,read_file,env,scheme,host,query,fragment,decode,exec_output,type_of,get_string,backtrace_last_error,backtrace_current"
+INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits,hash_seed,hash_mix_int,hash_mix_string,hash_mix_bytes,hash_finish"
+STRING_RETURNING_FUNCS := "sha256,pith_json_format_float,chr,read_file,env,scheme,host,query,fragment,decode,exec_output,type_of,get_string,backtrace_last_error,backtrace_current,debug,debug_quote_string,debug_bytes_text"
 BYTES_RETURNING_FUNCS := "bytes_from_string_utf8,read_file_bytes,read_file_bytes_range,tcp_read_bytes,bytes_slice,bytes_concat,secure_random_bytes"
 LIST_RETURNING_FUNCS := "args,range,repeat_val,zeros,sort,sort_desc,reversed,take,drop,slice,unique,without,intersection,difference,flatten,chunks"
 LIST_STRING_RETURNING_FUNCS := "sort_strings,zip,enumerate,toml_keys"
-BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_is_empty,send,try_send,close,is_closed,is_done"
-VOID_METHODS := "reverse,clear,pith_list_push_value,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
-STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,list_join_uint,read_file,env,chr"
+BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_contains_skey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_contains_skey,set_is_empty,send,try_send,close,is_closed,is_done"
+VOID_METHODS := "reverse,clear,pith_list_push_value,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_insert_skey,map_remove,map_remove_ikey,map_remove_bkey,map_remove_skey,map_clear,set_add,set_add_int,set_add_bytes,set_add_skey,set_remove,set_remove_int,set_remove_bytes,set_remove_skey,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
+STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,list_join_uint,read_file,env,chr,debug"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
 # encoding in docs/ir-contract.md). this one holds those that report a
@@ -178,6 +178,7 @@ pub fn ir_opt_getter_pair_name(name: String) -> String:
         "map_get_opt" => "map_find"
         "map_get_ikey_opt" => "map_find_ikey"
         "map_get_bkey_opt" => "map_find_bkey"
+        "map_get_skey_opt" => "map_find_skey"
         "channel_recv" => "channel_recv_pair"
         "channel_try_recv" => "channel_try_recv_pair"
         _ => ""
@@ -246,12 +247,12 @@ pub fn ir_is_list_type(type_name: String) -> Bool:
 # ir_strict_keyed_type gives "map_uint" for unsigned keys.
 pub fn ir_is_map_type(type_name: String) -> Bool:
     return match type_name:
-        "map" | "map_int" | "map_uint" | "map_bytes" => true
+        "map" | "map_int" | "map_uint" | "map_bytes" | "map_skey" => true
         _ => false
 
-# whether `type_name` is one of a set, where "set_bytes" only picks a function too
+# whether `type_name` is one of a set, where "set_bytes" and "set_skey" only pick a function too
 pub fn ir_is_set_type(type_name: String) -> Bool:
-    return type_name == "set" or type_name == "set_int" or type_name == "set_bytes"
+    return type_name == "set" or type_name == "set_int" or type_name == "set_bytes" or type_name == "set_skey"
 
 # the function of std.runtime.maps that does `name` for a map of the type `map_type`. `name`
 # is the one for String keys, and the other kinds of keys have functions of their own.
@@ -262,6 +263,7 @@ pub fn ir_map_call(name: String, map_type: String) -> String:
         "map_int" => for_key(name, "_ikey")
         "map_uint" => for_key(name, "_ukey")
         "map_bytes" => for_key(name, "_bkey")
+        "map_skey" => for_key(name, "_skey")
         _ => name
 
 # the same for std.runtime.sets, whose plain names are for String elements
@@ -269,13 +271,14 @@ pub fn ir_set_call(name: String, set_type: String) -> String:
     return match set_type:
         "set_int" => name + "_int"
         "set_bytes" => name + "_bytes"
+        "set_skey" => name + "_skey"
         _ => name
 
 # every function that does one of `names` for a map, whatever its keys are
 pub fn ir_map_calls(names: List[String]) -> Set[String]:
     mut calls: Set[String] := {}
     for name in names:
-        for map_type in ["map", "map_int", "map_bytes"]:
+        for map_type in ["map", "map_int", "map_bytes", "map_skey"]:
             calls.add(ir_map_call(name, map_type))
     return calls
 

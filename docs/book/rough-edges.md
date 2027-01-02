@@ -10,13 +10,20 @@ Use it for things you'd be happy to fix on a Sunday.
 
 - **`sort` doesn't sort in place.** It returns a sorted copy.
 - **Assigning a list doesn't copy it.** Use `.copy()`.
-- **`==` doesn't work on lists, maps and sets.** Use `lists_equal` or
-  `sets_equal` from `std.collections` (for maps, compare lengths and keys). On
-  structs, `==` asks whether they're the same struct, not whether the fields
-  match.
-- **Map keys are ints, `Bool`, payload-free enums, `Pointer`, `String` or `Bytes`.**
-  For structs, floats, or custom ordering, use `SortedMap` (or `OrderedMap` for
-  insertion order) in `std.collections`, or key by a string.
+- **`==` on plain structs compares identity.** `List`, `Map`, and `Set` compare by
+  content with `==` when their element or value types support structural equality. On a
+  struct without `@derive(Eq)`, `==` still asks whether both sides are the same handle.
+  Add `@derive(Eq)` to compare structs by their fields, and `@derive(Debug)` for
+  `debug(x)`.
+- **Struct and enum map keys are opt-in and immutable.** `Map` keys and `Set` elements
+  can be integers, `Bool`, payload-free enums, `Pointer`, `String`, `Bytes`, or deeply
+  immutable structs and payload-carrying enums with `@derive(Eq, Hash)`. For floats,
+  mutable structs, or custom ordering, use `SortedMap` (or `OrderedMap` for insertion
+  order) in `std.collections`, or key by a string.
+- **Indexing (`xs[i]`, `m[k]`) always traps on a miss.** Both inside and outside `T!`
+  functions, an out-of-range index or missing map key stops the task (or fails the
+  request with 500 inside a server handler). Use `.get(...)` for an optional result
+  across `List`, `Map`, `String`, `Bytes`, and `Array`.
 - **Maps and sets have no order.** It changes every time the program runs. Sort the
   keys if the order matters.
 - **The HTTP client has no timeout by default.** Set one.

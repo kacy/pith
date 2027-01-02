@@ -207,7 +207,10 @@ fn extract_relative_nodes(start: Int, end: Int) -> List[Node]:
         mut type_args := n.type_args
         if type_args >= 0:
             type_args = type_args - start
-        out.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe))
+        mut attrs := n.attrs
+        if attrs >= 0:
+            attrs = attrs - start
+        out.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe, attrs))
         i += 1
     return out
 
@@ -888,6 +891,8 @@ test "a program gets the modules of the builtins that it calls, however it write
     for lines in ["print(\"a\". trim())", "print((\"a\"\n    .trim()))", "f := \"a\".trim"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "text")
     assert_eq(modules_for("fn main():\n    print(\"a\".repeat(2))\n"), "new_text")
+    assert_eq(modules_for("fn main():\n    print(debug(\"a\"))\n"), "joins lists new_text numbers text")
+    assert_eq(modules_for("fn main():\n    print(\"a\".debug())\n"), "joins lists new_text numbers text")
     # what a text shows can be a list, number, bool, or join
     assert_eq(modules_for("fn main():\n    print(\"\{4:>10\}\")\n"), "joins lists new_text numbers text")
     for lines in ["xs := [1]. copy()", "f := fn(xs: List[Int]) => xs.sort()", "[1].remove(0)"]:

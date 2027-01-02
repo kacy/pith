@@ -30,15 +30,6 @@ pub struct IrEmitHooks:
     # a block, and the pattern that has just bound names for it or -1
     pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
-    # the way out of a function that can fail, for an error with this message
-    pub emit_miss: fn(String)
-
-# a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
-# the other two are how many values were in flight and how many loops were open before it.
-pub struct DeferredLine:
-    pub end_label: String
-    pub inflight: Int
-    pub open_loops: Int
 
 # a generic function or method that something calls with certain type arguments.
 pub struct GenericInstance:
@@ -356,6 +347,14 @@ pub mut ir_used_struct_dtors: Map[String, Bool] := {}
 pub mut ir_used_inline_struct_dtors: Map[Int, Bool] := {}
 # non-generic boxed enum names whose `__enum_eq_<name>` was referenced in this module.
 pub mut ir_used_enum_eqs: Map[String, Bool] := {}
+# @derive(Eq) struct TypeIds whose `__eq_s_<tid>` was referenced in this module.
+pub mut ir_used_struct_eqs: Map[Int, Bool] := {}
+# TypeIds whose synthesized `__hash_t_<tid>` was referenced in this module.
+pub mut ir_used_hash_fns: Map[Int, Bool] := {}
+# TypeIds whose synthesized `__debug_t_<tid>` was referenced in this module.
+pub mut ir_used_debug_fns: Map[Int, Bool] := {}
+# active next-depth register while emitting a recursive `__eq_sd_<tid>` body, or -1.
+pub mut ir_active_eq_depth_reg := -1
 # named function symbol -> generated `__fnval_N` closure wrapper symbol.
 pub mut ir_named_fn_value_wrappers: Map[String, String] := {}
 # deferred lambda/spawn/fn-value wrapper IR lines appended after module bodies.
@@ -420,8 +419,6 @@ pub mut ir_current_func_optional_inner_kind := ""
 pub mut ir_current_func_returns_result := false
 # nesting depth of Result layers on the current function's return type (0 for non-Result, 1 for `T!`, 2 for `Result[Result[...], ...]`).
 pub mut ir_current_func_result_depth := 0
-# true when index/key/.value() misses propagate as String errors.
-pub mut ir_current_func_miss_fails := false
 # true when the current function uses the two-register result ABI (ret2).
 pub mut ir_result_abi_pair_return := false
 # true when the last emitted instruction terminated the current block with ret.
@@ -469,9 +466,8 @@ pub mut ir_borrowed_pat_binds: List[String] := []
 # transient return-constructor move candidates and moved local names.
 pub mut ir_return_move_candidates: Set[String] := {}
 pub mut ir_return_moved_names: Set[String] := {}
-# lazy shared cold error-return epilogue labels for the current function.
+# lazy shared cold error-return epilogue label for the current function.
 pub mut ir_shared_err_label := ""
-pub mut ir_shared_oob_label := ""
 # the arrays that have their storage in the frame, with their sizes.
 pub mut ir_frame_arrays: Map[String, Int] := {}
 # locals that own a spawned task handle detached on rebind/exit.
@@ -550,8 +546,6 @@ pub mut ir_defer_scope_starts: List[Int] := []
 pub mut ir_defer_loop_base_stack: List[Int] := []
 # loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
 pub mut ir_inflight_loop_base_stack: List[Int] := []
-# the deferred line that is being emitted, or none.
-pub mut ir_deferred_line: DeferredLine? := none
 
 # loop counter step nodes proven not to overflow.
 pub mut ir_counter_steps: Map[Int, Bool] := {}
@@ -617,7 +611,6 @@ pub struct IrFuncFrame:
     pub current_func_optional_inner_kind: String
     pub current_func_returns_result: Bool
     pub current_func_result_depth: Int
-    pub current_func_miss_fails: Bool
     pub result_abi_pair_return: Bool
     pub last_was_ret: Bool
     pub emitting_main_body: Bool
@@ -634,7 +627,6 @@ pub struct IrFuncFrame:
     pub return_moved_names: Set[String]
     pub locals_may_drop: Map[String, Bool]
     pub shared_err_label: String
-    pub shared_oob_label: String
     pub frame_arrays: Map[String, Int]
     pub task_owner_locals: List[String]
     pub rc_prologue_captures: List[String]
@@ -667,7 +659,6 @@ pub struct IrFuncFrame:
     pub defer_scope_starts: List[Int]
     pub defer_loop_base_stack: List[Int]
     pub inflight_loop_base_stack: List[Int]
-    pub deferred_line: DeferredLine?
     pub counter_steps: Map[Int, Bool]
     pub plain_int_arith: Bool
     pub exact_int_arith: Bool
@@ -696,7 +687,6 @@ fn ir_reset_func_body_globals():
     ir_current_func_optional_inner_kind = ""
     ir_current_func_returns_result = false
     ir_current_func_result_depth = 0
-    ir_current_func_miss_fails = false
     ir_last_was_ret = false
     ir_emitting_main_body = false
     ir_current_arc_func = ""
@@ -712,7 +702,6 @@ fn ir_reset_func_body_globals():
     ir_return_move_candidates = {}
     ir_return_moved_names = {}
     ir_shared_err_label = ""
-    ir_shared_oob_label = ""
     ir_frame_arrays = {}
     ir_task_owner_locals = []
     ir_rc_prologue_captures = []
@@ -744,7 +733,6 @@ fn ir_reset_func_body_globals():
     ir_defer_scope_starts = []
     ir_defer_loop_base_stack = []
     ir_inflight_loop_base_stack = []
-    ir_deferred_line = none
     ir_counter_steps = {}
     ir_plain_int_arith = false
     ir_exact_int_arith = false
@@ -774,7 +762,6 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_current_func_optional_inner_kind,
         ir_current_func_returns_result,
         ir_current_func_result_depth,
-        ir_current_func_miss_fails,
         ir_result_abi_pair_return,
         ir_last_was_ret,
         ir_emitting_main_body,
@@ -791,7 +778,6 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_return_moved_names,
         ir_locals_may_drop,
         ir_shared_err_label,
-        ir_shared_oob_label,
         ir_frame_arrays,
         ir_task_owner_locals,
         ir_rc_prologue_captures,
@@ -824,7 +810,6 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_defer_scope_starts,
         ir_defer_loop_base_stack,
         ir_inflight_loop_base_stack,
-        ir_deferred_line,
         ir_counter_steps,
         ir_plain_int_arith,
         ir_exact_int_arith,
@@ -863,7 +848,6 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_current_func_optional_inner_kind = saved.current_func_optional_inner_kind
     ir_current_func_returns_result = saved.current_func_returns_result
     ir_current_func_result_depth = saved.current_func_result_depth
-    ir_current_func_miss_fails = saved.current_func_miss_fails
     ir_result_abi_pair_return = saved.result_abi_pair_return
     ir_last_was_ret = saved.last_was_ret
     ir_emitting_main_body = saved.emitting_main_body
@@ -880,7 +864,6 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_return_moved_names = saved.return_moved_names
     ir_locals_may_drop = saved.locals_may_drop
     ir_shared_err_label = saved.shared_err_label
-    ir_shared_oob_label = saved.shared_oob_label
     ir_frame_arrays = saved.frame_arrays
     ir_task_owner_locals = saved.task_owner_locals
     ir_rc_prologue_captures = saved.rc_prologue_captures
@@ -913,7 +896,6 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_defer_scope_starts = saved.defer_scope_starts
     ir_defer_loop_base_stack = saved.defer_loop_base_stack
     ir_inflight_loop_base_stack = saved.inflight_loop_base_stack
-    ir_deferred_line = saved.deferred_line
     ir_counter_steps = saved.counter_steps
     ir_plain_int_arith = saved.plain_int_arith
     ir_exact_int_arith = saved.exact_int_arith
@@ -1129,6 +1111,10 @@ pub fn ir_reset_generic_dtor_maps():
     ir_used_struct_dtors = {}
     ir_used_inline_struct_dtors = {}
     ir_used_enum_eqs = {}
+    ir_used_struct_eqs = {}
+    ir_used_hash_fns = {}
+    ir_used_debug_fns = {}
+    ir_active_eq_depth_reg = -1
 
 # advance module ordinal and consume per-module driver flags at emit_ir_lines exit.
 pub fn ir_finish_module_emit():

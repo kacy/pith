@@ -126,17 +126,7 @@ unsafe fn scalar_norm_sq(a: *const u8, n: usize) -> f64 {
     sum
 }
 
-#[cfg(any(
-    test,
-    not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    ))
-))]
-mod scalar {
-    use super::{read_f32_le, read_f64_unaligned, write_f32_le, write_f64_unaligned};
-
-    pub(super) unsafe fn scalar_dot(a: *const u8, b: *const u8, n: usize) -> f64 {
+unsafe fn scalar_dot(a: *const u8, b: *const u8, n: usize) -> f64 {
     let mut s0 = 0.0f64;
     let mut s1 = 0.0f64;
     let mut s2 = 0.0f64;
@@ -165,7 +155,7 @@ mod scalar {
     sum
 }
 
-    pub(super) unsafe fn scalar_l2_sq(a: *const u8, b: *const u8, n: usize) -> f64 {
+unsafe fn scalar_l2_sq(a: *const u8, b: *const u8, n: usize) -> f64 {
     let mut s0 = 0.0f64;
     let mut s1 = 0.0f64;
     let mut s2 = 0.0f64;
@@ -198,6 +188,16 @@ mod scalar {
     }
     sum
 }
+
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))
+))]
+mod scalar {
+    use super::{read_f32_le, read_f64_unaligned, write_f32_le, write_f64_unaligned};
 
     pub(super) unsafe fn scalar_scale_inplace(a: *mut u8, n: usize, scale: f32) {
     let mut i = 0usize;
@@ -274,9 +274,7 @@ mod scalar {
         all(target_arch = "aarch64", target_endian = "little")
     ))
 ))]
-use scalar::{
-    scalar_dot, scalar_l2_sq, scalar_pack_f64, scalar_scale_inplace, scalar_unpack_f64,
-};
+use scalar::{scalar_pack_f64, scalar_scale_inplace, scalar_unpack_f64};
 
 // ---------------------------------------------------------------------------
 // x86-64 SIMD kernels (AVX-512F, AVX2+FMA, SSE2)
@@ -1899,38 +1897,45 @@ pub unsafe extern "C" fn pith_f32_dot(a: *const u8, b: *const u8, dims: i64) -> 
     let Some(n) = valid_dims(dims, MAX_F32_DIMS) else {
         return 0.0;
     };
-    #[cfg(target_arch = "x86_64")]
-    {
-        if n >= 16
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+    let res = {
+        #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::dot_avx512(a, b, n) };
+            if n >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::dot_avx512(a, b, n) }
+            } else if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::dot_avx2(a, b, n) }
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::dot_sse2(a, b, n) }
+            }
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::dot_avx2(a, b, n) };
+            // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
+            unsafe { neon::dot_neon(a, b, n) }
         }
-        // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
-        return unsafe { x86::dot_sse2(a, b, n) };
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        {
+            // SAFETY: Caller guarantees `n * 4` readable bytes.
+            unsafe { scalar_dot(a, b, n) }
+        }
+    };
+    if !res.is_finite() {
+        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 overflow and Inf - Inf false NaNs.
+        return unsafe { scalar_dot(a, b, n) };
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
-        return unsafe { neon::dot_neon(a, b, n) };
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
-    {
-        // SAFETY: Caller guarantees `n * 4` readable bytes.
-        unsafe { scalar_dot(a, b, n) }
-    }
+    res
 }
 
 /// Compute the squared L2 (Euclidean) distance between two packed little-endian
@@ -1949,38 +1954,45 @@ pub unsafe extern "C" fn pith_f32_l2_sq(a: *const u8, b: *const u8, dims: i64) -
     let Some(n) = valid_dims(dims, MAX_F32_DIMS) else {
         return 0.0;
     };
-    #[cfg(target_arch = "x86_64")]
-    {
-        if n >= 16
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+    let res = {
+        #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::l2_sq_avx512(a, b, n) };
+            if n >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::l2_sq_avx512(a, b, n) }
+            } else if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::l2_sq_avx2(a, b, n) }
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::l2_sq_sse2(a, b, n) }
+            }
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::l2_sq_avx2(a, b, n) };
+            // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
+            unsafe { neon::l2_sq_neon(a, b, n) }
         }
-        // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
-        return unsafe { x86::l2_sq_sse2(a, b, n) };
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        {
+            // SAFETY: Caller guarantees `n * 4` readable bytes.
+            unsafe { scalar_l2_sq(a, b, n) }
+        }
+    };
+    if !res.is_finite() {
+        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 difference and square overflow.
+        return unsafe { scalar_l2_sq(a, b, n) };
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
-        return unsafe { neon::l2_sq_neon(a, b, n) };
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
-    {
-        // SAFETY: Caller guarantees `n * 4` readable bytes.
-        unsafe { scalar_l2_sq(a, b, n) }
-    }
+    res
 }
 
 /// Compute `dot(a, b)`, `norm_sq(a)`, and `norm_sq(b)` in a single pass.
@@ -2087,8 +2099,8 @@ pub unsafe extern "C" fn pith_f32_cosine_similarity(a: *const u8, b: *const u8, 
     let mut nb = 0.0_f64;
     // SAFETY: Caller guarantees readable ranges; `na` and `nb` are valid stack outputs.
     let mut dot = unsafe { f32_cosine_parts(a, b, dims, &mut na, &mut nb) };
-    if na.is_infinite() || nb.is_infinite() || dot.is_infinite() {
-        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 square overflow.
+    if !na.is_finite() || !nb.is_finite() || !dot.is_finite() {
+        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 square overflow and false NaNs.
         (dot, na, nb) = unsafe { scalar_cosine_parts(a, b, n) };
     }
     if na.is_nan() || nb.is_nan() || dot.is_nan() {
@@ -2152,7 +2164,7 @@ pub unsafe extern "C" fn pith_f32_norm_sq(a: *const u8, dims: i64) -> f64 {
             unsafe { scalar_norm_sq(a, n) }
         }
     };
-    if res.is_infinite() {
+    if !res.is_finite() {
         // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 square overflow.
         return unsafe { scalar_norm_sq(a, n) };
     }
@@ -2708,5 +2720,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_finite_vectors_fall_back_to_f64_without_overflow_or_false_nan() {
+        // Dot cancellation: (+Inf) + (-Inf) in f32 lanes must recover exact 0.0 in f64.
+        let a_cancel = make_f32_bytes(&[2.0e19, 2.0e19], 0);
+        let b_cancel = make_f32_bytes(&[2.0e19, -2.0e19], 0);
+        let dot_cancel = unsafe { pith_f32_dot(a_cancel.as_ptr(), b_cancel.as_ptr(), 2) };
+        assert_eq!(dot_cancel, 0.0);
+
+        // Same cancellation across 16+ lanes (exercises AVX2 and AVX-512F paths too).
+        let a_wide: Vec<f32> = vec![2.0e19; 32];
+        let b_wide: Vec<f32> = (0..32)
+            .map(|i| if i % 2 == 0 { 2.0e19 } else { -2.0e19 })
+            .collect();
+        let ba_wide = make_f32_bytes(&a_wide, 0);
+        let bb_wide = make_f32_bytes(&b_wide, 0);
+        assert_eq!(
+            unsafe { pith_f32_dot(ba_wide.as_ptr(), bb_wide.as_ptr(), 32) },
+            0.0
+        );
+        assert_eq!(
+            unsafe { pith_f32_cosine_similarity(ba_wide.as_ptr(), bb_wide.as_ptr(), 32) },
+            0.0
+        );
+
+        // Dot product overflowing f32::MAX stays finite in f64.
+        let a_big = make_f32_bytes(&[2.0e19, 0.0], 0);
+        let b_big = make_f32_bytes(&[2.0e19, 0.0], 0);
+        let dot_big = unsafe { pith_f32_dot(a_big.as_ptr(), b_big.as_ptr(), 2) };
+        assert!(dot_big.is_finite());
+        let expected_sq = (2.0e19_f32 as f64) * (2.0e19_f32 as f64);
+        assert_close(dot_big, expected_sq, expected_sq, "large f32 dot");
+
+        // L2 squared overflowing f32::MAX on d*d stays finite in f64.
+        let zeros = make_f32_bytes(&[0.0, 0.0], 0);
+        let l2_big = unsafe { pith_f32_l2_sq(a_big.as_ptr(), zeros.as_ptr(), 2) };
+        assert!(l2_big.is_finite());
+        assert_close(l2_big, expected_sq, expected_sq, "large f32 l2_sq");
+
+        // L2 squared overflowing f32::MAX even on (a - b) stays finite in f64.
+        let a_sub = make_f32_bytes(&[2.0e38], 0);
+        let b_sub = make_f32_bytes(&[-2.0e38], 0);
+        let l2_sub = unsafe { pith_f32_l2_sq(a_sub.as_ptr(), b_sub.as_ptr(), 1) };
+        let d_sub = (2.0e38_f32 as f64) - (-2.0e38_f32 as f64);
+        assert!(l2_sub.is_finite());
+        assert_close(l2_sub, d_sub * d_sub, d_sub * d_sub, "sub-overflow f32 l2_sq");
+
+        // Genuine NaN inputs still return NaN.
+        let nan_vec = make_f32_bytes(&[f32::NAN, 1.0], 0);
+        let one_vec = make_f32_bytes(&[1.0, 1.0], 0);
+        assert!(unsafe { pith_f32_dot(nan_vec.as_ptr(), one_vec.as_ptr(), 2) }.is_nan());
+        assert!(unsafe { pith_f32_l2_sq(nan_vec.as_ptr(), one_vec.as_ptr(), 2) }.is_nan());
+        assert!(
+            unsafe { pith_f32_cosine_similarity(nan_vec.as_ptr(), one_vec.as_ptr(), 2) }.is_nan()
+        );
     }
 }

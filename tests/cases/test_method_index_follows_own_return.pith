@@ -1,7 +1,5 @@
-# how a method reads `xs[i]` or `m[k]` depends on its own return type: a
-# fallible method hands a miss back to its caller, and any other method
-# aborts on one. the free function emitted last here is not fallible, and
-# the methods after it must not take their choice from it.
+# Indexing in methods always traps uniformly (regardless of `-> Int!` vs `-> Int`),
+# while `.get(...)?` propagates misses cleanly in `-> Int!` methods.
 
 struct Table:
     pub items: List[Int]
@@ -17,10 +15,13 @@ fn plain_last(n: Int) -> Int:
 
 impl Table:
     fn item_at(i: Int) -> Int!:
-        return self.items[i]
+        return self.items.get(i)?
 
     fn name_count(name: String) -> Int!:
-        return self.names[name]
+        return self.names.get(name)?
+
+    fn strict_item_at(i: Int) -> Int!:
+        return self.items[i]
 
     fn count_of(name: String) -> Int:
         return self.names[name]
@@ -39,3 +40,7 @@ fn main():
     unnamed := t.name_count("zzz") catch 0 - 1
     print(unnamed.to_string())
     print(t.count_of("b").to_string())
+    trapped := isolate_call(fn():
+        _r := t.strict_item_at(7)
+    )
+    print("strict_trapped={trapped.starts_with("list index out of bounds:")}")

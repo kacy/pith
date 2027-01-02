@@ -1,0 +1,125 @@
+# Verify gRPC mTLS via serve_stream_tls_with_config, custom accept loop via
+# serve_stream_tls_connection, ALPN validation, peer_address(), and tls_state().
+import std.bytes as bytes
+import std.net.grpc as grpc
+import std.net.tcp as tcp
+import std.net.tls as tls
+import std.time as time
+
+CERT := "tests/live/fixtures/localhost.crt"
+KEY := "tests/live/fixtures/localhost.key"
+CA := "tests/live/fixtures/localhost-ca.crt"
+MTLS_PORT := 21025
+H2C_PORT := 21026
+CUSTOM_PORT := 21027
+
+fn handle_whoami(path: String, call: grpc.GrpcStream) -> Int!grpc.GrpcError:
+    if path != "/t.Auth/WhoAmI":
+        fail grpc.GrpcError(grpc.GRPC_UNIMPLEMENTED, "unknown method")
+    step := call.recv_message()!
+    if step.done:
+        fail grpc.GrpcError(grpc.GRPC_INVALID_ARGUMENT, "missing request")
+    peer := call.peer_address()
+    mut summary := "peer_loopback=" + (if peer.starts_with("127.0.0.1:"): "true" else: "false")
+    if let state = call.tls_state():
+        summary = summary + " tls=true alpn=" + state.negotiated_protocol + " client_auth=" + state.client_auth_verified.to_string() + " cn=" + state.peer_common_name
+    else:
+        summary = summary + " tls=false"
+    call.send_message(bytes.from_string_utf8(summary))
+    call.finish_ok()
+    return 0
+
+fn run_mtls_server():
+    cfg := tls.server_config(CERT, KEY) catch:
+        return
+    req := cfg.require_client_ca_file(CA) catch:
+        cfg.close()
+        return
+    # Intentionally omit with_alpn so serve_stream_tls_with_config defaults it cleanly.
+    grpc.serve_stream_tls_with_config("127.0.0.1", MTLS_PORT, req, handle_whoami) catch 0
+    req.close()
+
+fn run_h2c_server():
+    grpc.serve_stream("127.0.0.1", H2C_PORT, handle_whoami) catch 0
+
+fn run_custom_tls_server(ready: Channel[Bool]):
+    cfg := tls.server_config(CERT, KEY) catch:
+        ready.send(false)
+        return
+    req := cfg.with_alpn(["h2"]).require_client_ca_file(CA) catch:
+        cfg.close()
+        ready.send(false)
+        return
+    listener := tls.listen("127.0.0.1", CUSTOM_PORT, req) catch:
+        req.close()
+        ready.send(false)
+        return
+    ready.send(true)
+    conn := listener.accept() catch:
+        listener.close()
+        req.close()
+        return
+    grpc.serve_stream_tls_connection(conn, handle_whoami)
+    listener.close()
+    req.close()
+
+fn wait_for_port(port: Int, timeout_ms: Int) -> Bool:
+    mut waited := 0
+    while waited < timeout_ms:
+        probe := tcp.connect("127.0.0.1", port)
+        if probe.is_ok:
+            tcp.close(probe.ok)
+            return true
+        time.delay(25)
+        waited += 25
+    return false
+
+fn main() -> Int!:
+    # 1. Explicit ALPN without "h2" fails fast at bind time without closing caller config.
+    bad_cfg := tls.server_config(CERT, KEY)!.with_alpn(["http/1.1"])
+    defer bad_cfg.close()
+    bad_res := grpc.serve_stream_tls_with_config("127.0.0.1", MTLS_PORT, bad_cfg, handle_whoami)
+    assert(bad_res.is_err)
+    assert(bad_res.err.contains("ALPN"))
+
+    # 2. Live mTLS server: reject client without cert, accept client with cert.
+    spawn run_mtls_server()
+    assert(wait_for_port(MTLS_PORT, 10000))
+
+    no_cert_cfg := tls.client_config_with_ca_file(CA)!.with_alpn(["h2"])
+    defer no_cert_cfg.close()
+    rejected := grpc.dial_with_config("localhost", MTLS_PORT, no_cert_cfg)
+    if rejected.is_ok:
+        # TLS 1.3 delivers certificate_required alert on the first post-handshake read/RPC.
+        rpc_fail := rejected.ok.unary("/t.Auth/WhoAmI", bytes.from_string_utf8("hi"))
+        rejected.ok.close()
+        assert(rpc_fail.is_err)
+    print("mtls_no_cert_rejected=true")
+
+    good_cfg := tls.client_config_with_ca_file(CA)!.with_client_certificate(CERT, KEY)!.with_alpn(["h2"])
+    defer good_cfg.close()
+    mtls_conn := grpc.dial_with_config("localhost", MTLS_PORT, good_cfg)!
+    defer mtls_conn.close()
+    mtls_reply := mtls_conn.unary("/t.Auth/WhoAmI", bytes.from_string_utf8("hi")) catch why:
+        fail why.message
+    print("mtls=" + mtls_reply.to_string_utf8()!)
+
+    # 3. Live plaintext h2c server: peer_address() is loopback, tls_state() is none.
+    spawn run_h2c_server()
+    assert(wait_for_port(H2C_PORT, 10000))
+    h2c_conn := grpc.dial_h2c("127.0.0.1", H2C_PORT)!
+    defer h2c_conn.close()
+    h2c_reply := h2c_conn.unary("/t.Auth/WhoAmI", bytes.from_string_utf8("hi")) catch why:
+        fail why.message
+    print("h2c=" + h2c_reply.to_string_utf8()!)
+
+    # 4. Custom accept loop using serve_stream_tls_connection with strict ["h2"] ALPN.
+    custom_ready := Channel[Bool](1)
+    spawn run_custom_tls_server(custom_ready)
+    assert(custom_ready.recv().unwrap_or(false))
+    custom_conn := grpc.dial_with_config("localhost", CUSTOM_PORT, good_cfg)!
+    defer custom_conn.close()
+    custom_reply := custom_conn.unary("/t.Auth/WhoAmI", bytes.from_string_utf8("hi")) catch why:
+        fail why.message
+    print("custom=" + custom_reply.to_string_utf8()!)
+    return 0

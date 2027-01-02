@@ -111,11 +111,13 @@ There's more, such as `dedent`, `indent`, `capitalize`, `center`, `zfill` and `r
 ## Work with bytes
 
 `raw[i]` gives you a byte as an `Int`, from 0 to 255. Go past the end and the program stops.
-`bytes.get(raw, i)` returns 0 there instead.
+`raw.get(i)` returns `Int?` (`none` when out of bounds), and `bytes.get(raw, i)` returns 0
+there instead.
 
-`Bytes` never change. You also have `bytes.empty()`, `bytes.len(data)`,
-`bytes.is_empty(data)`, `bytes.slice(data, start, end)`, `bytes.concat(a, b)`,
-`bytes.eq(a, b)`, `bytes.starts_with(data, prefix)`, `bytes.substring_utf8(data, start, end)`,
+`Bytes` never change. You also have `bytes.empty()`, `bytes.zeros(n)`,
+`bytes.filled(n, byte)`, `bytes.len(data)`, `bytes.is_empty(data)`,
+`bytes.slice(data, start, end)`, `bytes.concat(a, b)`, `bytes.eq(a, b)`,
+`bytes.starts_with(data, prefix)`, `bytes.substring_utf8(data, start, end)`,
 and `bytes.index_of(data, needle)`.
 
 **Important:** don't compare tokens, signatures or other secrets with `bytes.eq` or `==`.
@@ -194,6 +196,7 @@ fn main() -> Int!:
 | Method | What it does |
 |---|---|
 | `write(data)`, `write_byte(n)` | Adds bytes |
+| `write_zeros(count)`, `write_filled(count, byte)` | Appends repeated bytes via `memset` |
 | `write_string_utf8(text)`, `write_line_utf8(text)` | Adds text, with a newline for the second |
 | `bytes()` | A copy of what's there |
 | `string()` | The same as a `String`, without checking that it's valid text |
@@ -209,8 +212,9 @@ For batch writes without intermediate slices, `ByteBuffer` also has `write_range
 If you know roughly how big it'll get, start with `bytes.buffer_with_capacity(n)`.
 
 `ByteArray` is for bytes you change in place. Start with `bytes.array()`,
-`bytes.array_with_capacity(n)`, `bytes.array_from(data)` or `bytes.array_filled(count, value)`,
-and use `get`, `set`, `push`, `write`, `len`, `clear` or `bytes()`.
+`bytes.array_with_capacity(n)`, `bytes.array_from(data)`, `bytes.array_from_bytes(data)`,
+or `bytes.array_filled(count, value)` (`memset`-backed), and use `get`, `set`, `push`,
+`write`, `write_zeros`, `write_filled`, `resize_fill`, `len`, `clear` or `bytes()`.
 
 A buffer frees its memory when nothing holds it any more, so you rarely need `free`.
 

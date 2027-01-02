@@ -1698,6 +1698,11 @@ pub fn serve(host: String, port: Int, dispatch: fn(String, Bytes) -> Bytes!GrpcE
 pub fn serve_tls(host: String, port: Int, cert: String, key: String, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> Int!:
     return h2server.listen_h2_tls(host, port, cert, key, grpc_serve_handler(dispatch))!
 
+# serve grpc over http/2 with a caller-built tls.Config (for mTLS, TLS 1.3,
+# custom handshake timeouts, or verify_connection hooks). borrows `config`.
+pub fn serve_tls_with_config(host: String, port: Int, config: tls.Config, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> Int!:
+    return h2server.listen_h2_tls_with_config(host, port, config, grpc_serve_handler(dispatch))!
+
 # --- body-level serving (streaming-capable dispatch) --------------------------
 #
 # serve() deframes one request message and frames one reply — the unary shape. a
@@ -1780,6 +1785,10 @@ pub fn serve_body(host: String, port: Int, dispatch: fn(String, Bytes) -> Bytes!
 pub fn serve_body_tls(host: String, port: Int, cert: String, key: String, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> Int!:
     return h2server.listen_h2_tls(host, port, cert, key, grpc_serve_body_handler(dispatch))!
 
+# like serve_body_tls, using a caller-built tls.Config. borrows `config`.
+pub fn serve_body_tls_with_config(host: String, port: Int, config: tls.Config, dispatch: fn(String, Bytes) -> Bytes!GrpcError) -> Int!:
+    return h2server.listen_h2_tls_with_config(host, port, config, grpc_serve_body_handler(dispatch))!
+
 # --- streaming serving (incremental) ------------------------------------------
 #
 # the buffered paths above hold the whole request until the client half-closes,
@@ -1845,6 +1854,15 @@ impl GrpcStream:
     # the client sent no grpc-timeout.
     pub fn deadline_ms() -> Int:
         return self.deadline
+
+    # remote peer address ("ip:port") captured when the connection opened, or ""
+    # for offline test streams.
+    pub fn peer_address() -> String:
+        return self.stream.peer_address()
+
+    # negotiated TLS connection state for this stream, or none on cleartext h2c.
+    pub fn tls_state() -> tls.ConnectionState?:
+        return self.stream.tls_state()
 
     # whether a graceful shutdown has begun. a long-lived handler polls this
     # between messages and ends its own stream while it still can — that is the
@@ -1963,7 +1981,7 @@ guard live_mu:
     mut live_streams: Map[Int, GrpcStream] := {}
     mut next_live_id := 0
     mut closed_by_shutdown := 0
-mut stream_watch_started := false
+stream_watch_started := AtomicInt(0)
 
 # how many rpcs a graceful shutdown had to close because their handler did not.
 #
@@ -2035,13 +2053,11 @@ fn stream_drain_watch():
             time.delay(shutdown.WAKE_SLICE_MS)
             cleared = not shutdown.requested()
 
-# start the one watchdog, once. both serve_stream entry points call it, and it
-# needs no lock for the same reason the dispatch slot needs none: it runs before
-# the listener exists, and the guard makes a second serve_stream a no-op.
+# start the one watchdog, once, atomically so concurrent custom accept loops
+# calling serve_stream_connection or serve_stream_tls_connection cannot race.
 fn start_stream_drain_watch():
-    if stream_watch_started:
+    if not stream_watch_started.compare_set(0, 1):
         return
-    stream_watch_started = true
     # a bare, unqualified call so `spawn` accepts it. the task parks on the
     # shutdown flag, so under the green runtime it holds no worker.
     spawn stream_drain_watch()
@@ -2104,6 +2120,25 @@ pub fn serve_stream(host: String, port: Int, dispatch: fn(String, GrpcStream) ->
 pub fn serve_stream_tls(host: String, port: Int, cert: String, key: String, dispatch: fn(String, GrpcStream) -> Int!GrpcError) -> Int!:
     start_stream_drain_watch()
     return h2server.listen_h2_tls_streaming(host, port, cert, key, grpc_serve_stream_handler(dispatch))!
+
+# like serve_stream_tls, using a caller-built tls.Config (for mTLS, TLS 1.3,
+# custom handshake timeouts, or verify_connection hooks). borrows `config`.
+pub fn serve_stream_tls_with_config(host: String, port: Int, config: tls.Config, dispatch: fn(String, GrpcStream) -> Int!GrpcError) -> Int!:
+    start_stream_drain_watch()
+    return h2server.listen_h2_tls_streaming_with_config(host, port, config, grpc_serve_stream_handler(dispatch))!
+
+# serve one already-accepted cleartext h2c socket with a stream-level gRPC
+# dispatch. useful for custom accept loops with pre-handshake filtering or
+# connection limits.
+pub fn serve_stream_connection(fd: Int, dispatch: fn(String, GrpcStream) -> Int!GrpcError):
+    start_stream_drain_watch()
+    h2server.serve_h2c_streaming_connection(fd, grpc_serve_stream_handler(dispatch))
+
+# serve one already-handshaked TLS connection with a stream-level gRPC dispatch.
+# checks ALPN "h2" and closes the connection on return.
+pub fn serve_stream_tls_connection(tls_conn: tls.Conn, dispatch: fn(String, GrpcStream) -> Int!GrpcError):
+    start_stream_drain_watch()
+    h2server.serve_h2_tls_streaming_connection(tls_conn, grpc_serve_stream_handler(dispatch))
 
 # --- server request context --------------------------------------------------
 

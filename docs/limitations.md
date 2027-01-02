@@ -11,13 +11,17 @@ edges](book/rough-edges.md).
 
 - **A variant pattern must be qualified**. Write `Color.Red`, or `colors.Color.Red` for
   an enum from another module. A bare name in a pattern matches every value, so `Red` on
-  its own is an error (E228). `==` on two enums compares the variant and what's in it,
-  by content. The exceptions are structs and interface values, which compare by
-  identity, so `Box.Holds(P(1)) == Box.Holds(P(1))` is false.
-- **`==` is refused on lists, maps and sets**. You get E217. Use `lists_equal` or
-  `sets_equal` from `std.collections`. For a map, compare the lengths and look up each
-  key. `==` on two structs asks whether they're the same struct, not whether their
-  fields match.
+  its own is an error (E228). `==` on two enums compares the variant and its payloads by
+  content. For a struct payload, `==` uses structural equality when the struct has
+  `@derive(Eq)` and identity otherwise; interface values compare by identity.
+- **Struct equality, hashing, and debug formatting are opt-in via `@derive`**. `==` and
+  `!=` compare `List`, `Map`, and `Set` by content whenever their element or value types
+  support structural equality (otherwise E217). On structs without `@derive(Eq)`, `==`
+  compares reference identity so existing handle checks stay valid. Add `@derive(Eq)` for
+  field-by-field equality (with a depth cap to stop cyclic graphs), `@derive(Eq, Hash)`
+  on deeply immutable structs or payload-carrying enums to enable `.hash()` and use them
+  as `Map` keys or `Set` elements, and `@derive(Debug)` for `debug(x)` / `x.debug()`
+  (depth-capped at 64 levels, with `SecretBytes` and `@debug(redact)` fields redacted).
 - **Range patterns take integer literals or compile-time integer constants**. `0..=9`,
   `0..10`, `-5..=-1`, `LO..=HI`, `-LO..=-HI`, `mod.LO..=mod.HI`, and immutable constant
   integer locals all work on an integer, with `|` and guards. A mutable or non-constant
@@ -47,18 +51,22 @@ edges](book/rough-edges.md).
   out. A list, an optional, a tuple, an enum variant, a closure and a type parameter can't
   have one (E331). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
   fixed length](arrays.md#where-an-array-cant-go) has the full list.
-- **Set elements and map keys must be ints, `Bool`, payload-free enums, `Pointer`, strings or bytes**. Any other type is E254,
-  including `Float`, payload-carrying enums, structs, tuples and optionals. For ordered
-  maps or arbitrary key types with a custom comparator, use `SortedMap` (or `OrderedMap`
-  for insertion order) in `std.collections`. A map's values can be any type, optionals too.
+- **Set elements and map keys must be hashable and immutable**. Supported key types are
+  integers, `Bool`, payload-free enums, `Pointer`, `String`, `Bytes`, and deeply
+  immutable structs or payload-carrying enums with `@derive(Eq, Hash)`. Any other type is
+  E254, including `Float`, mutable structs, structs without `@derive(Eq, Hash)`, tuples,
+  lists, maps, sets, and optionals. For ordered maps or arbitrary key types with a custom
+  comparator, use `SortedMap` (or `OrderedMap` for insertion order) in `std.collections`.
+  A map's values can be any type, optionals too.
 - **Maps and sets have no order**. `keys()` and a `for` loop can give a different order
   on every run, so sort when it matters. To repeat a run's order while you debug, set
   `PITH_HASH_SEED` to a number.
-- **Some runtime errors stop the process**. A list index out of range, a missing map key,
-  `.value()` on `none` and `.ok` of a failed result print `pith runtime error: ...` and
-  exit. In a function that returns `T!` or `T!String`, they become an error you can catch.
-  Division by zero and integer overflow exit either way. To avoid the question, use
-  `xs.get(i)` and `m.get(k)`, which return an optional.
+- **Indexing and unwrap traps always stop the task or request**. A list or `Bytes` index
+  out of range, a missing map key, `.value()` on `none`, `.ok` of a failed result, `.err`
+  of an ok result, division by zero, and integer overflow always print
+  `pith runtime error: ...` and stop, both inside and outside `T!` functions. When
+  absence is expected, use `.get(...)`, which returns `T?` across `List`, `Map`,
+  `String`, `Bytes`, and `Array[T, N]`.
 
   In an HTTP, WebSocket or gRPC handler, a crash like these (including stack overflows in
   compiled Pith code and runtime allocation failures) ends only that request, and the
@@ -123,15 +131,21 @@ edges](book/rough-edges.md).
 - **A `json.parse` handle belongs to the task that parsed it**. In another task it reads
   as invalid: `type_of` gives `"invalid"` and the getters give empty values. Pass the
   text, or a struct from `json.decode[T]`, to the other task.
-- **`json.decode[T]` and `json.encode_value` cover structs, lists, and maps**. Top-level
-  targets can be a struct, `List[T]`, or `Map[String, T]`. Struct fields must be public,
-  and can hold `Int`, sized integers (`Int8`..`Int64`, `UInt`, `UInt8`..`UInt64`),
-  `String`, `Bool`, `Float`, payload-free enums, optionals of those, other structs,
-  `List[T]` / `List[T?]`, or `Map[String, T]` / `Map[String, T?]`. A struct can hold
-  itself through an optional, a list or a map. Everything else is E219: payload-carrying
-  enums, tuples, sets, maps with non-`String` keys, nested optionals (`T??`), private or
-  weak fields, and bare top-level scalars. Read and build those with `json.parse` and
-  `json.make_object`.
+- **`json.decode[T]` and `json.encode_value` cover structs, enums, lists, and maps**.
+  Top-level targets can be a struct, an enum (unit or payload-carrying), `List[T]`, or
+  `Map[String, T]`. Struct fields must be public (or marked `@json(skip)`), and can hold
+  `Int`, sized integers (`Int8`..`Int64`, `UInt`, `UInt8`..`UInt64`), `String`, `Bool`,
+  `Float`, unit or payload-carrying enums, optionals of those, other structs,
+  `List[T]` / `List[T?]`, or `Map[String, T]` / `Map[String, T?]`. Structs and fields
+  support `@json(rename = "...")`, `@json(skip)`, `@json(omit_empty)`, and
+  `@json(deny_unknown)`. Enums default to external tagging and support
+  `@json(tag = "...")` (internal tagging for struct or unit variants),
+  `@json(tag = "...", content = "...")` (adjacent tagging), and variant
+  `@json(rename = "...")`. A struct or enum can hold itself through an optional, a list,
+  a map, or a finite base variant. Everything else is E219: tuples, sets, maps with
+  non-`String` keys, nested optionals (`T??`), unskipped private or weak fields,
+  unskipped guarded fields, and bare top-level scalars. Read and build those with
+  `json.parse` and `json.make_object`.
 - **Some values change between `json.encode_value` and `json.decode`**. `NaN` and the
   infinities are written as `null`. A `none` is written as `null` too, and a field with a
   default reads that as its default, so a `limit: Int? = 5` that was `none` comes back

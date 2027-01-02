@@ -113,10 +113,10 @@ stack trace:
 ```
 
 There's no third site, so the program stops and tells you where. If you aren't
-sure an index is there, `sites.get(2)` gives you a `String?` instead.
-
-**Note:** inside a function that returns `T!`, a bad index becomes an ordinary
-error that the caller can `catch`.
+sure an index is there, `sites.get(2)` gives you a `String?` instead. The same
+rule applies inside `T!` functions: indexing (`xs[i]`, `m[k]`) always traps on a
+miss, while `.get(...)` returns `T?` across `List`, `Map`, `String`, `Bytes`,
+and `Array`.
 
 ## Clean up on the way out
 

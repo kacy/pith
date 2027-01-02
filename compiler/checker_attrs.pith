@@ -1,0 +1,793 @@
+# checker_attrs.pith: declaration, field, and variant attribute validation and metadata.
+#
+# Stores resolved @json(...), @derive(...), and @debug(...) metadata per concrete
+# TypeId so both checker passes (undecodable, derive validation, Map/Set key checks)
+# and IR emitters (JSON codecs, synthesized Eq/Hash/Debug) share one source of truth.
+
+from ast import Node, binding_name, get_node, node_attrs, node_child, node_kind
+from checker_diagnostics import report_error_at, report_error_with_fix_at
+from checker_guards import is_guarded_field, is_guarding_field, is_weak_field, struct_field_guard_of
+from checker_tables import is_interface_type, struct_declared_module
+from type_names import is_builtin_type_name, written_names
+from types import TypeInfo, TypeKind, get_type_info, is_error_type, is_none_type, lookup_type_id, type_text
+
+# Per-field JSON encoding and decoding metadata.
+pub struct JsonFieldAttr:
+    pub wire_name: String
+    pub skip: Bool = false
+    pub omit_empty: Bool = false
+
+# Per-struct JSON metadata, parallel to TypeInfo.fields.
+pub struct JsonStructAttr:
+    pub deny_unknown: Bool = false
+    pub fields: List[JsonFieldAttr] = []
+    pub has_any_attr: Bool = false
+
+# Per-enum JSON tagging and variant rename metadata.
+pub struct JsonEnumAttr:
+    pub tag: String = ""
+    pub content: String = ""
+    pub variant_wire_names: List[String] = []
+    pub has_any_attr: Bool = false
+
+# Requested @derive(...) traits for a struct or enum.
+pub struct DeriveAttr:
+    pub eq: Bool = false
+    pub hash: Bool = false
+    pub debug: Bool = false
+    pub decl_idx: Int = -1
+
+mut struct_json_attrs: Map[Int, JsonStructAttr] := {}
+mut enum_json_attrs: Map[Int, JsonEnumAttr] := {}
+mut type_derives: Map[Int, DeriveAttr] := {}
+mut struct_debug_redacted: Map[Int, List[Bool]] := {}
+
+# Snapshot of all attribute tables for LSP incremental checking.
+pub struct AttrStateSnapshot:
+    struct_json_attrs: Map[Int, JsonStructAttr]
+    enum_json_attrs: Map[Int, JsonEnumAttr]
+    type_derives: Map[Int, DeriveAttr]
+    struct_debug_redacted: Map[Int, List[Bool]]
+
+# Reset all attribute tables between compilations.
+pub fn reset_attr_state():
+    struct_json_attrs = {}
+    enum_json_attrs = {}
+    type_derives = {}
+    struct_debug_redacted = {}
+
+fn copy_bool_list_map(src: Map[Int, List[Bool]]) -> Map[Int, List[Bool]]:
+    mut out: Map[Int, List[Bool]] := {}
+    for k, val in src:
+        out.insert(k, val.copy())
+    return out
+
+# Copy attribute tables for checker snapshots.
+pub fn take_attr_snapshot() -> AttrStateSnapshot:
+    return AttrStateSnapshot(
+        struct_json_attrs: struct_json_attrs.copy(),
+        enum_json_attrs: enum_json_attrs.copy(),
+        type_derives: type_derives.copy(),
+        struct_debug_redacted: copy_bool_list_map(struct_debug_redacted))
+
+# Restore attribute tables from a checker snapshot.
+pub fn restore_attr_snapshot(s: AttrStateSnapshot):
+    struct_json_attrs = s.struct_json_attrs.copy()
+    enum_json_attrs = s.enum_json_attrs.copy()
+    type_derives = s.type_derives.copy()
+    struct_debug_redacted = copy_bool_list_map(s.struct_debug_redacted)
+
+# JSON metadata for a struct tid, synthesizing defaults when unannotated.
+pub fn struct_json_attr(tid: Int) -> JsonStructAttr:
+    if let found = struct_json_attrs.get(tid):
+        return found
+    info := get_type_info(tid)
+    mut fields: List[JsonFieldAttr] := []
+    for name in info.fields:
+        fields.push(JsonFieldAttr(wire_name: name))
+    return JsonStructAttr(deny_unknown: false, fields: fields, has_any_attr: false)
+
+# JSON metadata for an enum tid, synthesizing defaults when unannotated.
+pub fn enum_json_attr(tid: Int) -> JsonEnumAttr:
+    if let found = enum_json_attrs.get(tid):
+        return found
+    info := get_type_info(tid)
+    mut names: List[String] := []
+    for vname in info.variants:
+        names.push(vname)
+    return JsonEnumAttr(tag: "", content: "", variant_wire_names: names, has_any_attr: false)
+
+# Wire name of variant `vi` on enum `tid`.
+pub fn enum_variant_wire_name(tid: Int, vi: Int) -> String:
+    eattr := enum_json_attr(tid)
+    if vi >= 0 and vi < eattr.variant_wire_names.len():
+        return eattr.variant_wire_names[vi]
+    info := get_type_info(tid)
+    if vi >= 0 and vi < info.variants.len():
+        return info.variants[vi]
+    return ""
+
+# Requested @derive(...) traits for `tid`, or an empty DeriveAttr if none.
+pub fn type_derive_attr(tid: Int) -> DeriveAttr:
+    if let found = type_derives.get(tid):
+        return found
+    return DeriveAttr()
+
+# Whether field `i` of struct `tid` is marked `@debug(redact)`.
+pub fn struct_field_is_redacted(tid: Int, field_idx: Int) -> Bool:
+    if let flags = struct_debug_redacted.get(tid):
+        if field_idx >= 0 and field_idx < flags.len():
+            return flags[field_idx]
+    return false
+
+# Check whether a JSON wire name is non-empty and free of ASCII control bytes.
+fn is_valid_json_wire_name(text: String) -> Bool:
+    if text.len() == 0:
+        return false
+    for i in 0..text.len():
+        if ord(text[i]) < 32:
+            return false
+    return true
+
+fn report_if(report: Bool, at: Int, message: String):
+    if report:
+        report_error_at(at, "E219", message)
+
+# Strip surrounding quotes and decode Pith escapes from a string_lit token value.
+fn decode_string_lit(raw: String) -> String:
+    mut inner := raw
+    if inner.len() >= 2 and inner[0] == "\"" and inner[inner.len() - 1] == "\"":
+        inner = inner.substring(1, inner.len() - 1)
+    mut out := ""
+    mut i := 0
+    while i < inner.len():
+        ch := inner[i]
+        if ch == "\\" and i + 1 < inner.len():
+            nxt := inner[i + 1]
+            decoded := match nxt:
+                "n" => "\n"
+                "r" => "\r"
+                "t" => "\t"
+                "\\" => "\\"
+                "\"" => "\""
+                "\{" => "\{"
+                "\}" => "\}"
+                "0" => "\0"
+                _ => nxt
+            out = out + decoded
+            i += 2
+        else:
+            out = out + ch
+            i += 1
+    return out
+
+fn attr_string_value(arg_idx: Int, option: String, target_desc: String, report: Bool) -> String?:
+    arg := get_node(arg_idx)
+    if arg.children.len() != 1:
+        report_if(report, arg_idx, "@json({option} = ...) on {target_desc} requires a string value")
+        return none
+    val := get_node(arg.children[0])
+    if val.kind != "string_lit":
+        report_if(report, arg.children[0], "@json({option} = ...) on {target_desc} requires a string literal")
+        return none
+    decoded := decode_string_lit(val.value)
+    if not is_valid_json_wire_name(decoded):
+        report_if(report, arg.children[0], "@json({option} = ...) on {target_desc} must be a non-empty string with no control characters")
+        return none
+    return decoded
+
+fn require_flag_only(arg_idx: Int, attr_name: String, option: String, target_desc: String, report: Bool):
+    if get_node(arg_idx).children.len() > 0:
+        report_if(report, arg_idx, "@{attr_name}({option}) on {target_desc} does not take a value")
+
+fn parse_derive_attr(attr_idx: Int, target_desc: String, decl_idx: Int, report: Bool, derive: DeriveAttr) -> DeriveAttr:
+    attr := get_node(attr_idx)
+    if attr.children.is_empty():
+        report_if(report, attr_idx, "@derive(...) on {target_desc} requires at least one trait name (Eq, Hash, or Debug)")
+        return derive
+    mut eq := derive.eq
+    mut hash := derive.hash
+    mut debug := derive.debug
+    for arg_idx in attr.children:
+        arg := get_node(arg_idx)
+        if arg.children.len() > 0:
+            report_if(report, arg_idx, "@derive argument '{arg.value}' on {target_desc} does not take a value")
+            continue
+        match arg.value:
+            "Eq" =>
+                if eq:
+                    report_if(report, arg_idx, "duplicate 'Eq' in @derive on {target_desc}")
+                eq = true
+            "Hash" =>
+                if hash:
+                    report_if(report, arg_idx, "duplicate 'Hash' in @derive on {target_desc}")
+                hash = true
+            "Debug" =>
+                if debug:
+                    report_if(report, arg_idx, "duplicate 'Debug' in @derive on {target_desc}")
+                debug = true
+            _ => report_if(report, arg_idx, "unknown @derive trait '{arg.value}' on {target_desc}; expected Eq, Hash, or Debug")
+    return DeriveAttr(eq: eq, hash: hash, debug: debug, decl_idx: decl_idx)
+
+# Validate and optionally register attributes on a struct declaration.
+# Pass `tid = -1` for uninstantiated generic declarations (validation only).
+pub fn register_struct_attrs(tid: Int, decl_idx: Int, report: Bool):
+    decl := get_node(decl_idx)
+    target_desc := "struct " + written_names(decl.value)
+    mut deny_unknown := false
+    mut has_any_json := false
+    mut derive := DeriveAttr(decl_idx: decl_idx)
+
+    for attr_idx in node_attrs(decl_idx):
+        attr := get_node(attr_idx)
+        if attr.value == "derive":
+            derive = parse_derive_attr(attr_idx, target_desc, decl_idx, report, derive)
+        elif attr.value == "json":
+            has_any_json = true
+            if attr.children.is_empty():
+                report_if(report, attr_idx, "@json(...) on {target_desc} requires at least one option (deny_unknown)")
+            for arg_idx in attr.children:
+                arg := get_node(arg_idx)
+                if arg.value == "deny_unknown":
+                    require_flag_only(arg_idx, "json", "deny_unknown", target_desc, report)
+                    deny_unknown = true
+                else:
+                    report_if(report, arg_idx, "unknown @json option '{arg.value}' on {target_desc}; supported option: deny_unknown")
+        else:
+            report_if(report, attr_idx, "unknown attribute '@{attr.value}' on {target_desc}; expected @derive or @json")
+
+    mut field_attrs: List[JsonFieldAttr] := []
+    mut redacted_flags: List[Bool] := []
+    mut field_names: List[String] := []
+    mut wire_seen: Map[String, String] := {}
+    mut has_any_redact := false
+
+    for child in decl.children:
+        cn := get_node(child)
+        if cn.kind != "field":
+            continue
+        fname := binding_name(cn.value)
+        field_names.push(fname)
+        fdesc := "field '{fname}' of {target_desc}"
+        mut wire := fname
+        mut renamed := false
+        mut skip := false
+        mut omit_empty := false
+        mut redacted := false
+
+        for attr_idx in node_attrs(child):
+            attr := get_node(attr_idx)
+            if attr.value == "json":
+                has_any_json = true
+                if attr.children.is_empty():
+                    report_if(report, attr_idx, "@json(...) on {fdesc} requires at least one option (rename, skip, or omit_empty)")
+                for arg_idx in attr.children:
+                    arg := get_node(arg_idx)
+                    match arg.value:
+                        "rename" =>
+                            if renamed:
+                                report_if(report, arg_idx, "duplicate @json(rename = ...) on {fdesc}")
+                            if let val = attr_string_value(arg_idx, "rename", fdesc, report):
+                                wire = val
+                                renamed = true
+                        "skip" =>
+                            require_flag_only(arg_idx, "json", "skip", fdesc, report)
+                            skip = true
+                        "omit_empty" =>
+                            require_flag_only(arg_idx, "json", "omit_empty", fdesc, report)
+                            omit_empty = true
+                        _ => report_if(report, arg_idx, "unknown @json option '{arg.value}' on {fdesc}; supported options: rename, skip, omit_empty")
+            elif attr.value == "debug":
+                if attr.children.is_empty():
+                    report_if(report, attr_idx, "@debug(...) on {fdesc} requires an option (redact)")
+                for arg_idx in attr.children:
+                    arg := get_node(arg_idx)
+                    if arg.value == "redact":
+                        require_flag_only(arg_idx, "debug", "redact", fdesc, report)
+                        redacted = true
+                        has_any_redact = true
+                    else:
+                        report_if(report, arg_idx, "unknown @debug option '{arg.value}' on {fdesc}; supported option: redact")
+            else:
+                report_if(report, attr_idx, "unknown attribute '@{attr.value}' on {fdesc}; expected @json or @debug")
+
+        if skip and (renamed or omit_empty):
+            report_if(report, child, "@json(skip) cannot be combined with rename or omit_empty on {fdesc}")
+
+        if not skip:
+            if let prev_field = wire_seen.get(wire):
+                if prev_field != fname:
+                    report_if(report, child, "duplicate JSON field name '{wire}' on {target_desc} (used by '{prev_field}' and '{fname}')")
+            else:
+                wire_seen.insert(wire, fname)
+
+        field_attrs.push(JsonFieldAttr(wire_name: wire, skip: skip, omit_empty: omit_empty))
+        redacted_flags.push(redacted)
+
+    if tid < 0:
+        return
+
+    # Auto-skip compiler-synthesized guard mutex fields when every field guarded by that
+    # mutex is explicitly marked @json(skip).
+    mut final_fields: List[JsonFieldAttr] := []
+    for fa, i in field_attrs:
+        fname := field_names[i]
+        if not fa.skip and is_guarding_field(tid, fname):
+            mut all_guarded_skipped := true
+            for other_name, j in field_names:
+                if struct_field_guard_of(tid, other_name) == fname and not field_attrs[j].skip:
+                    all_guarded_skipped = false
+                    break
+            if all_guarded_skipped:
+                has_any_json = true
+                final_fields.push(JsonFieldAttr(wire_name: fa.wire_name, skip: true, omit_empty: false))
+                continue
+        final_fields.push(fa)
+
+    if has_any_json:
+        struct_json_attrs.insert(tid, JsonStructAttr(deny_unknown: deny_unknown, fields: final_fields, has_any_attr: true))
+    if derive.eq or derive.hash or derive.debug:
+        type_derives.insert(tid, derive)
+    if has_any_redact:
+        struct_debug_redacted.insert(tid, redacted_flags)
+
+# Validate and optionally register attributes on an enum declaration.
+# Pass `tid = -1` for uninstantiated generic declarations (validation only).
+pub fn register_enum_attrs(tid: Int, decl_idx: Int, report: Bool):
+    decl := get_node(decl_idx)
+    target_desc := "enum " + written_names(decl.value)
+    mut tag := ""
+    mut content := ""
+    mut has_tag := false
+    mut has_content := false
+    mut has_any_json := false
+    mut derive := DeriveAttr(decl_idx: decl_idx)
+
+    for attr_idx in node_attrs(decl_idx):
+        attr := get_node(attr_idx)
+        if attr.value == "derive":
+            derive = parse_derive_attr(attr_idx, target_desc, decl_idx, report, derive)
+        elif attr.value == "json":
+            has_any_json = true
+            if attr.children.is_empty():
+                report_if(report, attr_idx, "@json(...) on {target_desc} requires at least one option (tag, content)")
+            for arg_idx in attr.children:
+                arg := get_node(arg_idx)
+                match arg.value:
+                    "tag" =>
+                        if has_tag:
+                            report_if(report, arg_idx, "duplicate @json(tag = ...) on {target_desc}")
+                        if let val = attr_string_value(arg_idx, "tag", target_desc, report):
+                            tag = val
+                            has_tag = true
+                    "content" =>
+                        if has_content:
+                            report_if(report, arg_idx, "duplicate @json(content = ...) on {target_desc}")
+                        if let val = attr_string_value(arg_idx, "content", target_desc, report):
+                            content = val
+                            has_content = true
+                    _ => report_if(report, arg_idx, "unknown @json option '{arg.value}' on {target_desc}; supported options: tag, content")
+        else:
+            report_if(report, attr_idx, "unknown attribute '@{attr.value}' on {target_desc}; expected @derive or @json")
+
+    if has_content and not has_tag:
+        report_if(report, decl_idx, "@json(content = ...) requires 'tag' on {target_desc}")
+    if has_tag and has_content and tag == content:
+        report_if(report, decl_idx, "@json 'tag' and 'content' keys must be different on {target_desc}")
+
+    mut variant_wires: List[String] := []
+    mut wire_seen: Map[String, String] := {}
+    for child in decl.children:
+        cn := get_node(child)
+        if cn.kind != "variant":
+            continue
+        vname := cn.value
+        vdesc := "variant '{vname}' of {target_desc}"
+        mut wire := vname
+        mut renamed := false
+        for attr_idx in node_attrs(child):
+            attr := get_node(attr_idx)
+            if attr.value == "json":
+                has_any_json = true
+                if attr.children.is_empty():
+                    report_if(report, attr_idx, "@json(...) on {vdesc} requires rename = \"...\"")
+                for arg_idx in attr.children:
+                    arg := get_node(arg_idx)
+                    if arg.value == "rename":
+                        if renamed:
+                            report_if(report, arg_idx, "duplicate @json(rename = ...) on {vdesc}")
+                        if let val = attr_string_value(arg_idx, "rename", vdesc, report):
+                            wire = val
+                            renamed = true
+                    else:
+                        report_if(report, arg_idx, "unknown @json option '{arg.value}' on {vdesc}; supported option: rename")
+            else:
+                report_if(report, attr_idx, "unknown attribute '@{attr.value}' on {vdesc}; expected @json")
+
+        if let prev_v = wire_seen.get(wire):
+            if prev_v != vname:
+                report_if(report, child, "duplicate JSON variant name '{wire}' on {target_desc} (used by '{prev_v}' and '{vname}')")
+        else:
+            wire_seen.insert(wire, vname)
+        variant_wires.push(wire)
+
+    if tid < 0:
+        return
+
+    if has_any_json:
+        enum_json_attrs.insert(tid, JsonEnumAttr(tag: tag, content: content, variant_wire_names: variant_wires, has_any_attr: true))
+    if derive.eq or derive.hash or derive.debug:
+        type_derives.insert(tid, derive)
+
+# ---------------------------------------------------------------
+# @derive(Eq, Hash, Debug) predicates and validation
+# ---------------------------------------------------------------
+
+# True when `tid` is std.crypto.secret.SecretBytes, which always redacts on Debug/show.
+pub fn is_secret_bytes_tid(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    if info.kind != TypeKind.Struct:
+        return false
+    return written_names(info.name) == "SecretBytes" and struct_declared_module(tid) == "std.crypto.secret"
+
+# True when `tid` is a struct that opted into structural equality via @derive(Eq).
+pub fn type_has_derived_eq(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    return type_derive_attr(tid).eq
+
+# True when `tid` is a struct or payload-carrying enum with @derive(Hash).
+pub fn type_has_derived_hash(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    return type_derive_attr(tid).hash
+
+# True when `tid` is a struct or enum with @derive(Debug).
+pub fn type_has_derived_debug(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    return type_derive_attr(tid).debug
+
+fn is_sync_builtin_struct(name: String) -> Bool:
+    return ["Mutex", "WaitGroup", "Semaphore", "AtomicInt"].contains(name)
+
+fn is_unit_enum_tid(tid: Int) -> Bool:
+    info := get_type_info(tid)
+    if info.kind != TypeKind.Enum:
+        return false
+    for vlist in info.variant_types:
+        if vlist.len() > 0:
+            return false
+    return true
+
+# True when comparing two values of `tid` could encounter a Float (where NaN != NaN,
+# so pointer-identity shortcut `a == b => true` is unsafe).
+pub fn type_contains_float(tid: Int, seen: Map[Int, Bool]) -> Bool:
+    if tid < 0 or seen.contains_key(tid):
+        return false
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Primitive => return info.name == "Float"
+        TypeKind.Optional | TypeKind.List | TypeKind.Set | TypeKind.Array => return type_contains_float(info.inner, seen)
+        TypeKind.Result => return type_contains_float(info.inner, seen) or type_contains_float(info.value_type, seen)
+        TypeKind.Map => return type_contains_float(info.key_type, seen) or type_contains_float(info.value_type, seen)
+        TypeKind.Tuple =>
+            for el in info.elements:
+                if type_contains_float(el, seen):
+                    return true
+            return false
+        TypeKind.Struct =>
+            seen.insert(tid, true)
+            for ft in info.field_types:
+                if type_contains_float(ft, seen):
+                    return true
+            return false
+        TypeKind.Enum =>
+            seen.insert(tid, true)
+            for vlist in info.variant_types:
+                for pt in vlist:
+                    if type_contains_float(pt, seen):
+                        return true
+            return false
+        _ => return false
+
+# True when `tid` can reach itself recursively through fields, payloads, or containers.
+pub fn type_is_recursive(tid: Int, target: Int, seen: Map[Int, Bool]) -> Bool:
+    if tid < 0 or seen.contains_key(tid):
+        return false
+    seen.insert(tid, true)
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Optional | TypeKind.List | TypeKind.Set | TypeKind.Array =>
+            return info.inner == target or type_is_recursive(info.inner, target, seen)
+        TypeKind.Result =>
+            return info.inner == target or info.value_type == target or type_is_recursive(info.inner, target, seen) or type_is_recursive(info.value_type, target, seen)
+        TypeKind.Map =>
+            return info.key_type == target or info.value_type == target or type_is_recursive(info.key_type, target, seen) or type_is_recursive(info.value_type, target, seen)
+        TypeKind.Tuple =>
+            for el in info.elements:
+                if el == target or type_is_recursive(el, target, seen):
+                    return true
+            return false
+        TypeKind.Struct =>
+            for ft in info.field_types:
+                if ft == target or type_is_recursive(ft, target, seen):
+                    return true
+            return false
+        TypeKind.Enum =>
+            for vlist in info.variant_types:
+                for pt in vlist:
+                    if pt == target or type_is_recursive(pt, target, seen):
+                        return true
+            return false
+        _ => return false
+
+# Returns "" when `tid` supports structural value equality, or a diagnostic reason otherwise.
+pub fn type_supports_value_eq(tid: Int, seen: Map[Int, Bool]) -> String:
+    if tid < 0 or is_error_type(tid) or is_none_type(tid):
+        return ""
+    if seen.contains_key(tid):
+        return ""
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Primitive => return ""
+        TypeKind.Array | TypeKind.Optional | TypeKind.List | TypeKind.Set =>
+            return type_supports_value_eq(info.inner, seen)
+        TypeKind.Result =>
+            p1 := type_supports_value_eq(info.inner, seen)
+            if p1 != "":
+                return p1
+            return type_supports_value_eq(info.value_type, seen)
+        TypeKind.Map =>
+            p1 := type_supports_value_eq(info.key_type, seen)
+            if p1 != "":
+                return p1
+            return type_supports_value_eq(info.value_type, seen)
+        TypeKind.Tuple =>
+            for el in info.elements:
+                p := type_supports_value_eq(el, seen)
+                if p != "":
+                    return p
+            return ""
+        TypeKind.Enum =>
+            seen.insert(tid, true)
+            for vlist in info.variant_types:
+                for pt in vlist:
+                    p := type_supports_value_eq(pt, seen)
+                    if p != "":
+                        return p
+            return ""
+        TypeKind.Struct =>
+            if is_interface_type(tid):
+                return "interface value {type_text(tid)} does not support structural equality"
+            if is_sync_builtin_struct(info.name):
+                return "{info.name} does not support structural equality"
+            if not type_derive_attr(tid).eq:
+                return "struct {type_text(tid)} does not derive Eq; add @derive(Eq) to struct {written_names(info.name)}"
+            seen.insert(tid, true)
+            for ft in info.field_types:
+                p := type_supports_value_eq(ft, seen)
+                if p != "":
+                    return p
+            return ""
+        _ => return "{type_text(tid)} does not support structural equality"
+
+# Returns "" when `tid` is deeply immutable and hashable (safe for .hash() and Map/Set keys).
+pub fn type_is_deeply_hashable(tid: Int, seen: Map[Int, Bool]) -> String:
+    if tid < 0 or is_error_type(tid):
+        return ""
+    if seen.contains_key(tid):
+        return ""
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Primitive =>
+            if info.name == "Float":
+                return "Float cannot be hashed (NaN != NaN and -0.0 == 0.0)"
+            return ""
+        TypeKind.Optional => return type_is_deeply_hashable(info.inner, seen)
+        TypeKind.Tuple =>
+            for el in info.elements:
+                p := type_is_deeply_hashable(el, seen)
+                if p != "":
+                    return p
+            return ""
+        TypeKind.Enum =>
+            if is_unit_enum_tid(tid):
+                return ""
+            if not type_derive_attr(tid).hash:
+                return "enum {type_text(tid)} does not derive Hash; add @derive(Eq, Hash) to enum {written_names(info.name)}"
+            seen.insert(tid, true)
+            for vlist in info.variant_types:
+                for pt in vlist:
+                    p := type_is_deeply_hashable(pt, seen)
+                    if p != "":
+                        return p
+            return ""
+        TypeKind.Struct =>
+            if is_interface_type(tid) or is_sync_builtin_struct(info.name):
+                return "{type_text(tid)} cannot be hashed"
+            if is_secret_bytes_tid(tid):
+                return "SecretBytes cannot be hashed"
+            if not type_derive_attr(tid).hash:
+                return "struct {type_text(tid)} does not derive Hash; add @derive(Eq, Hash) to struct {written_names(info.name)}"
+            seen.insert(tid, true)
+            for fname, i in info.fields:
+                if info.field_mut[i]:
+                    return "field '{fname}' of struct {type_text(tid)} is mutable"
+                if is_guarded_field(tid, fname) or is_guarding_field(tid, fname):
+                    return "field '{fname}' of struct {type_text(tid)} uses a guard lock"
+                if is_weak_field(tid, fname):
+                    return "field '{fname}' of struct {type_text(tid)} is weak"
+                p := type_is_deeply_hashable(info.field_types[i], seen)
+                if p != "":
+                    return p
+            return ""
+        TypeKind.List | TypeKind.Map | TypeKind.Set =>
+            return "mutable {info.kind.name()} {type_text(tid)} cannot be hashed"
+        _ => return "{type_text(tid)} cannot be hashed"
+
+# Returns "" when `tid` supports Debug formatting, or a diagnostic reason otherwise.
+pub fn type_supports_debug(tid: Int, seen: Map[Int, Bool]) -> String:
+    if tid < 0 or is_error_type(tid) or is_none_type(tid):
+        return ""
+    if seen.contains_key(tid):
+        return ""
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Primitive => return ""
+        TypeKind.Array | TypeKind.Optional | TypeKind.List | TypeKind.Set =>
+            return type_supports_debug(info.inner, seen)
+        TypeKind.Result =>
+            p1 := type_supports_debug(info.inner, seen)
+            if p1 != "":
+                return p1
+            return type_supports_debug(info.value_type, seen)
+        TypeKind.Map =>
+            p1 := type_supports_debug(info.key_type, seen)
+            if p1 != "":
+                return p1
+            return type_supports_debug(info.value_type, seen)
+        TypeKind.Tuple =>
+            for el in info.elements:
+                p := type_supports_debug(el, seen)
+                if p != "":
+                    return p
+            return ""
+        TypeKind.Enum =>
+            if is_unit_enum_tid(tid):
+                return ""
+            if not type_derive_attr(tid).debug:
+                return "enum {type_text(tid)} does not derive Debug; add @derive(Debug) to enum {written_names(info.name)}"
+            seen.insert(tid, true)
+            for vlist in info.variant_types:
+                for pt in vlist:
+                    p := type_supports_debug(pt, seen)
+                    if p != "":
+                        return p
+            return ""
+        TypeKind.Struct =>
+            if is_secret_bytes_tid(tid):
+                return ""
+            if is_interface_type(tid) or is_sync_builtin_struct(info.name):
+                return "{type_text(tid)} does not implement Debug"
+            if not type_derive_attr(tid).debug:
+                return "struct {type_text(tid)} does not derive Debug; add @derive(Debug) to struct {written_names(info.name)}"
+            seen.insert(tid, true)
+            for ft, i in info.field_types:
+                if struct_field_is_redacted(tid, i):
+                    continue
+                p := type_supports_debug(ft, seen)
+                if p != "":
+                    return p
+            return ""
+        _ => return "{type_text(tid)} does not implement Debug"
+
+# Validate all @derive(Eq, Hash, Debug) constraints on one concrete struct or enum `tid`.
+pub fn validate_type_derives(tid: Int, decl_idx: Int):
+    if tid < 0:
+        return
+    d := type_derive_attr(tid)
+    if not d.eq and not d.hash and not d.debug:
+        return
+    at := if decl_idx >= 0: decl_idx else: d.decl_idx
+    info := get_type_info(tid)
+    kind_word := if info.kind == TypeKind.Struct: "struct" else: "enum"
+    tname := type_text(tid)
+
+    if d.hash and not d.eq:
+        report_error_with_fix_at(at, "E219", "@derive(Hash) on {kind_word} {tname} also requires @derive(Eq)", "write `@derive(Eq, Hash)`")
+
+    if info.kind == TypeKind.Struct:
+        if d.eq:
+            mut seen: Map[Int, Bool] := {tid: true}
+            for fname, i in info.fields:
+                if is_guarded_field(tid, fname) or is_guarding_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Eq) on struct {tname}: field '{fname}' uses a guard lock (comparing two guarded structs risks deadlock)")
+                    break
+                if is_weak_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Eq) on struct {tname}: field '{fname}' is weak")
+                    break
+                p := type_supports_value_eq(info.field_types[i], seen)
+                if p != "":
+                    report_error_at(at, "E219", "cannot @derive(Eq) on struct {tname}: field '{fname}': {p}")
+                    break
+        if d.hash:
+            mut seen: Map[Int, Bool] := {tid: true}
+            for fname, i in info.fields:
+                if info.field_mut[i]:
+                    report_error_at(at, "E219", "cannot @derive(Hash) on struct {tname}: field '{fname}' is mutable (keys must be deeply immutable)")
+                    break
+                if is_guarded_field(tid, fname) or is_guarding_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Hash) on struct {tname}: field '{fname}' uses a guard lock")
+                    break
+                if is_weak_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Hash) on struct {tname}: field '{fname}' is weak")
+                    break
+                p := type_is_deeply_hashable(info.field_types[i], seen)
+                if p != "":
+                    report_error_at(at, "E219", "cannot @derive(Hash) on struct {tname}: field '{fname}': {p}")
+                    break
+        if d.debug:
+            mut seen: Map[Int, Bool] := {tid: true}
+            for fname, i in info.fields:
+                if is_guarded_field(tid, fname) or is_guarding_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Debug) on struct {tname}: field '{fname}' uses a guard lock")
+                    break
+                if is_weak_field(tid, fname):
+                    report_error_at(at, "E219", "cannot @derive(Debug) on struct {tname}: field '{fname}' is weak")
+                    break
+                if struct_field_is_redacted(tid, i):
+                    continue
+                p := type_supports_debug(info.field_types[i], seen)
+                if p != "":
+                    report_error_at(at, "E219", "cannot @derive(Debug) on struct {tname}: field '{fname}': {p}")
+                    break
+    elif info.kind == TypeKind.Enum:
+        if d.eq:
+            mut seen: Map[Int, Bool] := {tid: true}
+            mut reported_eq := false
+            for vname, vi in info.variants:
+                for pt in info.variant_types[vi]:
+                    p := type_supports_value_eq(pt, seen)
+                    if p != "":
+                        report_error_at(at, "E219", "cannot @derive(Eq) on enum {tname}: variant '{vname}': {p}")
+                        reported_eq = true
+                        break
+                if reported_eq:
+                    break
+        if d.hash:
+            mut seen: Map[Int, Bool] := {tid: true}
+            mut reported_hash := false
+            for vname, vi in info.variants:
+                for pt in info.variant_types[vi]:
+                    p := type_is_deeply_hashable(pt, seen)
+                    if p != "":
+                        report_error_at(at, "E219", "cannot @derive(Hash) on enum {tname}: variant '{vname}': {p}")
+                        reported_hash = true
+                        break
+                if reported_hash:
+                    break
+        if d.debug:
+            mut seen: Map[Int, Bool] := {tid: true}
+            mut reported_dbg := false
+            for vname, vi in info.variants:
+                for pt in info.variant_types[vi]:
+                    p := type_supports_debug(pt, seen)
+                    if p != "":
+                        report_error_at(at, "E219", "cannot @derive(Debug) on enum {tname}: variant '{vname}': {p}")
+                        reported_dbg = true
+                        break
+                if reported_dbg:
+                    break
+
+# Validate @derive(...) on all non-generic structs and enums declared in `root`,
+# after every type in the module has been registered.
+pub fn validate_module_derives(root: Node, predeclared: Map[Int, Int]):
+    for child in root.children:
+        mut idx := child
+        if node_kind(idx) == "pub":
+            idx = node_child(idx, 0)
+        if let tid = predeclared.get(idx):
+            validate_type_derives(tid, idx)

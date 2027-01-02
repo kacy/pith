@@ -11,6 +11,37 @@ tiers.
 
 ### Added
 
+- Structural equality (`==` and `!=`) for `List`, `Map`, and `Set` whenever
+  their element or value types support structural equality, plus opt-in
+  `@derive(Eq, Hash, Debug)` on structs and enums, `std.hash.Hasher` and
+  `.hash()` using per-process randomized seeds and length-prefixing, depth-capped
+  `debug(x)` / `x.debug()` with automatic `SecretBytes` redaction and
+  `@debug(redact)` field redaction, and deeply immutable `@derive(Eq, Hash)`
+  struct and payload-carrying enum keys in `Map[K, V]` and `Set[K]`.
+- Shared `@attr(...)` declaration syntax, JSON attributes (`@json(rename = "...")`,
+  `@json(skip)`, `@json(omit_empty)`, `@json(deny_unknown)` on structs/fields;
+  `@json(tag = "...")`, `@json(tag = "...", content = "...")`, and
+  `@json(rename = "...")` on enums/variants), and full payload-carrying enum
+  support (external, adjacent, and internal tagging) in `json.decode`,
+  `json.decode_text`, and `json.encode_value`.
+- `Bytes.get(i) -> Int?` and `Array[T, N].get(i) -> T?` for uniform safe
+  optional access alongside `List.get`, `Map.get`, and `String.get`.
+- Built-in saturating and checked arithmetic across all signed and unsigned
+  integer types (`saturating_add`, `saturating_sub`, `saturating_mul`,
+  `saturating_neg` on signed ints, `checked_add`, `checked_sub`, `checked_mul`,
+  `checked_div`, `checked_rem`, `checked_neg` on signed ints) plus
+  `Float.to_int_checked() -> Int?`, lowered inline in IR without heap
+  allocation when consumed by `if let`, `unwrap_or`, `match`, or `?`.
+- `std.net.http2.server` `listen_h2_tls_with_config`,
+  `listen_h2_tls_streaming_with_config`, `ServerStream.peer_address()`, and
+  `ServerStream.tls_state()`; `std.net.grpc` `serve_tls_with_config`,
+  `serve_body_tls_with_config`, `serve_stream_tls_with_config`,
+  `serve_stream_connection`, `serve_stream_tls_connection`,
+  `GrpcStream.peer_address()`, and `GrpcStream.tls_state()`; and `std.net.tls`
+  `Config.alpn_protocols()` and `copy_connection_state`.
+- `memset`-backed bulk byte fills in `std.bytes`: `zeros(n)`, `filled(n, b)`,
+  `ByteBuffer.write_zeros(n)` / `write_filled(n, b)`, and
+  `ByteArray.write_zeros(n)` / `write_filled(n, b)` / `resize_fill(new_len, b)`.
 - DWARF v4 debug info in the LLVM backend via `-g`, `--debug`, or
   `PITH_DEBUG_INFO=1`: emits real `DIFile`, `DISubprogram`, full instruction
   line tables (including control-flow headers), and parameter/local variable
@@ -50,6 +81,10 @@ tiers.
 
 ### Changed
 
+- Unified indexing and unwrap trap semantics everywhere: `xs[i]`, `xs[i] = v`,
+  `m[k]`, `.value()` on `none`, `.ok` on a failed result, and `.err` on an ok
+  result now always trap (isolated per request in servers), both inside and
+  outside `T!` functions. Use `.get(...)` when absence is expected.
 - `PITH_OBJECT_CACHE` is now enabled by default for LLVM release builds and
   caches compiled parts in the per-user cache directory
   (`$XDG_CACHE_HOME/pith/objects` or `~/.cache/pith/objects`). Set
@@ -88,6 +123,20 @@ tiers.
 
 ### Fixed
 
+- `runtime/src/simd_f32.rs`: `pith_f32_dot` and `pith_f32_l2_sq` (and
+  `pith_f32_cosine_similarity` / `pith_f32_norm_sq` on non-finite results) now
+  fall back to `f64` scalar accumulation when `f32` SIMD lanes overflow or
+  produce `+Inf + (-Inf) = NaN` on finite inputs.
+- `std.bytes.array_filled` now validates `value` in `0..=255` even when
+  `count == 0`, uses a single `memset` instead of a byte-by-byte loop, and
+  returns an error on allocation failure.
+- `compiler/ir_types.pith` and `compiler/ir_lower.pith`: `ir_collect_held_kinds`
+  now recurses into `Channel[T]` and `Set[T]` and `for`-loop `set_to_list*` /
+  `map_keys*` conversions now emit `mark holds`, eliminating false static
+  borrow notices while keeping `Drop` tracking sound for channels and sets.
+- `std.net.grpc`: `start_stream_drain_watch` now uses `AtomicInt.compare_set`
+  so concurrent custom accept loops calling `serve_stream_connection` or
+  `serve_stream_tls_connection` cannot race.
 - `std.crypto.jwks` `Cache.load_keys` now coalesces concurrent cold or expired
   cache misses per handle through a wait channel without holding `jwks_mu`
   across network I/O or JSON parsing. Waiters receive the same parsed keys or

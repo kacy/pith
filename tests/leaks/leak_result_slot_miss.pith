@@ -1,8 +1,6 @@
-# `.ok` of a failed result and `.err` of one that did not fail, in functions that
-# return a result.
-#
-# the read fails the function, which has to release a result that only the read
-# had, and the locals of the function.
+# unwrapping failed results with `!` and reading `.ok` / `.err` on matching arms
+# in functions that return a result: an early exit has to release the result and
+# the locals of the function without leaking.
 import leakprobe as probe
 
 struct Box:
@@ -16,14 +14,17 @@ fn box(n: Int, wanted: Bool) -> Box!:
 
 fn name_of(n: Int, wanted: Bool) -> String!:
     label := "label {n}"
-    return label + box(n, wanted).ok.name
+    return label + box(n, wanted)!.name
 
 fn name_of_kept(n: Int, wanted: Bool) -> String!:
     made := box(n, wanted)
-    return made.ok.name + "!"
+    return made!.name + "!"
 
 fn reason_of(n: Int, wanted: Bool) -> String!:
-    return "because " + box(n, wanted).err
+    made := box(n, wanted)
+    if made.is_ok:
+        return "ok " + made.ok.name
+    return "because " + made.err
 
 fn length(r: String!) -> Int:
     return if r.is_ok: r.ok.len() else: r.err.len()

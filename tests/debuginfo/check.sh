@@ -67,13 +67,13 @@ grep -q "list index out of bounds:" <<<"$crash"
 if [ "${clang_version:-99}" -ge 21 ]; then
   grep -q "leaf_trace ($src:26)" <<<"$bt"
   grep -q "mid_trace ($src:29)" <<<"$bt"
-  grep -q "main ($src:37)" <<<"$bt"
-  grep -q "crash_oob ($src:32)" <<<"$crash"
-  grep -q "main ($src:41)" <<<"$crash"
+  grep -q "main ($src:39)" <<<"$bt"
+  grep -q "crash_oob ($src:34)" <<<"$crash"
+  grep -q "main ($src:43)" <<<"$crash"
 else
   # LLVM 19-20 omits `@[` inline caller comments at -O2; full multi-frame
   # traces are checked below on the non-inlined -O0 debug build.
-  grep -q "($src:32)" <<<"$crash"
+  grep -q "($src:34)" <<<"$crash"
 fi
 
 echo "=== 8. ELF DWARF & line-table checks ==="
@@ -116,11 +116,11 @@ if [ "${clang_version:-99}" -ge 21 ]; then
   grep -q "leaf_trace ($src:26)" <<<"$bt_o0"
 fi
 grep -q "mid_trace ($src:29)" <<<"$bt_o0"
-grep -q "main ($src:37)" <<<"$bt_o0"
+grep -q "main ($src:39)" <<<"$bt_o0"
 crash_o0=$(VERIFY_MODE=crash "$work/app_o0" 2>&1 || true)
 echo "$crash_o0"
-grep -q "crash_oob ($src:32)" <<<"$crash_o0"
-grep -q "main ($src:41)" <<<"$crash_o0"
+grep -q "crash_oob ($src:34)" <<<"$crash_o0"
+grep -q "main ($src:43)" <<<"$crash_o0"
 if command -v llvm-dwarfdump >/dev/null 2>&1; then
   finfo=$(llvm-dwarfdump --name=compute_float --show-children "$work/app_o0")
   grep -q 'DW_AT_name.*("rate")' <<<"$finfo"

@@ -109,7 +109,12 @@ echo "=== 9. -O0 debug build keeps Float variable type and full traces across LL
 PITH_OBJECT_CACHE=off PITH_LLVM_OPT=-O0 "$pith" build --release -g "$src" -o "$work/app_o0" >/dev/null 2>&1
 bt_o0=$(VERIFY_MODE=trace "$work/app_o0")
 echo "$bt_o0"
-grep -q "leaf_trace ($src:26)" <<<"$bt_o0"
+grep -q "std.debug.backtrace (std/debug.pith:" <<<"$bt_o0"
+if [ "${clang_version:-99}" -ge 21 ]; then
+  # `std.debug.backtrace` is a Forward wrapper whose inlined-at caller (`leaf_trace`)
+  # relies on LLVM 21+ `@[` inline-caller assembly comments.
+  grep -q "leaf_trace ($src:26)" <<<"$bt_o0"
+fi
 grep -q "mid_trace ($src:29)" <<<"$bt_o0"
 grep -q "main ($src:37)" <<<"$bt_o0"
 crash_o0=$(VERIFY_MODE=crash "$work/app_o0" 2>&1 || true)
